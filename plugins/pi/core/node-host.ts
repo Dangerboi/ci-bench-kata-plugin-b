@@ -111,7 +111,6 @@ export function spawnEvents([file, ...args]: string[], cwd: string): InboxStream
 	const proc = spawn(file, args, { cwd, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
 	followers.add(proc);
 	const exited = new Promise<void>(resolve => { proc.on("error", () => resolve()); proc.on("close", () => resolve()); }).finally(() => followers.delete(proc));
-	proc.unref();
 	if ("unref" in proc.stdout! && typeof proc.stdout.unref === "function") proc.stdout.unref();
 	return { lines: createInterface({ input: proc.stdout! }), exited, kill: () => { proc.kill("SIGKILL"); } };
 }
