@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "skipLibCheck": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment",
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "core/**/*.ts",
+    "plugins/*/src/**/*.ts",
+    "plugins/*/core/**/*.ts",
+    "plugins/*/types/**/*.ts",
+    "scripts/*.ts",
+    "evals/**/*.ts"
+  ],
+  "exclude": ["plugins/claude-code"]
+}
