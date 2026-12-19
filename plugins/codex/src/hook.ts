@@ -1,0 +1,402 @@
+import { GUARDED_TOOLS, MCP_WRITES, assistantMessage, codexSpawnText, SPAWN_PHASE, trackFreeSpawns, PLAN_UPDATED, bindsOrCloses, atDeadline, hookLeft, hookSignal, notes, sessionStore, outgoing, recordHook, settings, withCore, type CodexEvent, type CodexState } from "./codex-runtime";
+import { LEAD_RECIPIENT, PLAN_CLEARED, type Ledger } from "../core/session-ledger";
+import { LockTimeout } from "../core/file-session";
+import { updatePlanEnabled } from "./codex-config";
+import type { NativePhase } from "../core/native-mirror";
+import { createReadStream } from "node:fs";
+import { mcpVerb } from "../core/mcp";
+import { createInterface } from "node:readline";
+import { supplierOf, unclearText } from "../core/agent-hook";
+import type { KataCore } from "../core/core-api";
+import type { HostContext } from "../core/host-types";
+
+// Codex 0.174.0's spawn tool, with default features and with multi_agent_v2.
+const SPAWN = "collaborationspawn_agent";
+
+const input = await new Promise<string>(resolve => {
+  let text = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", chunk => { text += chunk; });
+  process.stdin.on("end", () => resolve(text));
+});
+// Input that is not JSON still names, in places, the event and the tool: enough to refuse a guarded tool.
+const partial = (key: string) => new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`).exec(input)?.[1];
+let unreadable = false;
+const event: CodexEvent = (() => {
+  try { return JSON.parse(input || "{}") as CodexEvent; }
+  catch { unreadable = true; return { hook_event_name: partial("hook_event_name"), tool_name: partial("tool_name"), agent_id: partial("agent_id") }; }
+})();
+const name = String(event.hook_event_name || "");
+const tool = String(event.tool_name || "");
+const rootId = String(event.session_id || "unknown");
+const asObject = (value: unknown): Record<string, any> => value && typeof value === "object" ? value as Record<string, any> : {};
+const agentId = typeof event.agent_id === "string" && event.agent_id ? event.agent_id : undefined;
+
+const specific = (hookEventName: string, fields: Record<string, unknown> = {}) => ({ hookSpecificOutput: { hookEventName, ...fields } });
+// The one output this hook prints, written at its end so the lead's warnings can join it.
+let output: Record<string, unknown> | undefined;
+const deny = (reason: string) => { output = specific("PreToolUse", { permissionDecision: "deny", permissionDecisionReason: reason }); };
+const allow = (updatedInput: Record<string, unknown>) => { output = specific("PreToolUse", { permissionDecision: "allow", updatedInput }); };
+const context = (hookEventName: string, text: string) => { if (text.trim()) output = specific(hookEventName, { additionalContext: text }); };
+// Every event that takes output takes a systemMessage (Codex's schemas); SessionEnd takes none, and a delegate's hooks never carry the lead's warnings.
+const render = (answer: Record<string, unknown> | undefined): string | undefined => {
+  const warnings = outgoing.warnings;
+  const final = warnings.length ? { ...answer, systemMessage: [answer?.systemMessage, ...warnings].filter(Boolean).join("\n\n") } : answer;
+  return final ? JSON.stringify(final) : undefined;
+};
+const inputOf = asObject(event.tool_input);
+// A lead spawn's child is `/root/<task_name>` (Codex's AgentPath::ROOT).
+const leadSpawnPath = (taskName: string) => `/root/${taskName}`;
+// The child's own rollout exists when SubagentStart runs; its first line names the spawn that made it. Unreadable: no path, and the child is untracked.
+async function rolloutAgentPath(file: unknown): Promise<string | undefined> {
+  if (typeof file !== "string" || !file) return undefined;
+  const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      const path = JSON.parse(line)?.payload?.source?.subagent?.thread_spawn?.agent_path;
+      return typeof path === "string" && path ? path : undefined;
+    }
+  } catch { /* unreadable */ } finally { lines.close(); }
+  return undefined;
+}
+const planOf = (value: unknown): NativePhase[] | undefined => {
+  if (!Array.isArray(value) || value.some(item => !item || typeof item.step !== "string" || !["pending", "in_progress", "completed"].includes(item.status))) return undefined;
+  return [{ name: "Tasks", tasks: value.map(item => ({ content: item.step.trim(), status: item.status })) }];
+};
+
+// The sources that mean the model's context was reset: what it held is no longer there.
+const RESET_SOURCES = ["compact", "clear", "resume"];
+
+// The recipient this hook speaks for in the core's ledger: the lead's, or the child's under its agent_id.
+const recipient = agentId ?? LEAD_RECIPIENT;
+
+// The recipient's context was reset (a resume, a clear, a compaction, a subagent's thread starting): what it was sent is no longer there. Forgetting only makes more due, so it is applied
+// at once, before anything slow, and a hook cut off later still saves it.
+const resetRecipient = (_state: CodexState, ledger: Ledger) => ledger.forget(recipient);
+
+// What a prompt carries for this recipient, and the mark that it was sent (the inbox poll, the told sections): the caller sets it in the step that sets the answer, after every wait, so a
+// hook cut off before that leaves everything still due.
+type Pending = { text: string; mark: () => void };
+// `contract`: the plugin supplies the lead's contract (see `decideSupply`); the ledger sends it once, and again after the lead's context was reset, so Kata is asked for it only while it is due.
+// A failure stub is told under its own name, so the contract itself is still due after it.
+async function promptContext(core: any, ctx: any, ledger: Ledger, contract = false): Promise<Pending> {
+  contract &&= !agentId && !ledger.holds(recipient, "contract");
+  const { sections } = await core.session.beforePrompt(ctx, { contract });
+  const inbox = sections.inbox || "";
+  const polled = () => ledger.polled(recipient, inbox || undefined);
+  // A subagent gets its assignment and inbox only: the plan and its update_plan rules are the lead's, and the hook refuses a subagent's update_plan.
+  if (agentId) {
+    const sent = ledger.unsent(recipient, [{ name: "assignment", text: sections.assignment }, { text: inbox }]);
+    return { text: sent.text, mark: () => { sent.mark(); polled(); } };
+  }
+  const sent = ledger.unsent(recipient, [...contract ? [{ name: sections.contractStub ? "contractStub" : "contract", text: sections.contract }] : [], { name: "assignment", text: sections.assignment }, { text: inbox }, { name: "rules", text: sections.todoRules }, { name: "plan", text: sections.plan, cleared: PLAN_CLEARED }]);
+  return { text: [sent.text, sections.todo].filter(Boolean).join("\n\n"), mark: () => { sent.mark(); polled(); } };
+}
+
+// What the core owes the lead that no plan change has carried. Asking takes the lines: the core marks them told, in its snapshot and on the delegate records, as it returns them.
+// The entries restored on a deadline do not bring back the marks on the delegate records, so a hook cut off during the wait inside `todo.view` (or the notice's own wait on the update_plan path) can lose the lines. A delegate is owed none.
+async function owedLines(core: any, ctx: any, save: (entries?: CodexState["entries"]) => Promise<void>): Promise<{ text: string; done: () => void }> {
+  if (agentId) return { text: "", done: () => undefined };
+  const held = structuredClone(ctx.sessionManager?.getBranch?.() ?? []) as CodexState["entries"];
+  atDeadline.save = () => save(held);
+  const text = String(await core.todo.view(ctx) ?? "");
+  return { text, done: () => { atDeadline.save = () => save(); } };
+}
+
+// Without [tools.update_plan] enabled the lead's plan is never mirrored; say so once per session. A delegate is never told.
+// The text, and the mark that it was told, which the caller sets in the step that sets the answer.
+async function updatePlanNotice(state: CodexState): Promise<{ text: string; mark: () => void }> {
+  const none = { text: "", mark: () => undefined };
+  if (agentId || state.notices?.updatePlan) return none;
+  const reading = await updatePlanEnabled(process.env, event.cwd || process.cwd());
+  if (reading.enabled !== "no") return none;
+  return { text: `Kata: update_plan is not enabled in ${reading.file}; plans are not mirrored. Set [tools.update_plan] enabled = true there and restart.`, mark: () => { (state.notices ??= {}).updatePlan = true; } };
+}
+
+// The session attention of `KATA_REF` the plugin writes in place of Kata's hook: start and end run in hook processes of their own, so the attention generation is the session's.
+const attentionCall = () => ({ harness: settings.host, session: rootId, launcher: `codex-${rootId}` });
+
+// With KATA_CODEX_CONTRACT on, the lead's SessionStart decides from Kata's hook status who supplies the contract and session attention: the plugin supplies what Kata's hook does not, and
+// nothing where Kata's answer is unclear (which the user is told). The plugin's attention starts here and ends at the lead's SessionEnd.
+async function decideSupply(root: KataCore, ctx: HostContext, state: CodexState): Promise<void> {
+  if (!settings.on("contract")) { state.supply = undefined; return; }
+  const hooks = await root.session.agentHooks(ctx, settings.host);
+  const supply = state.supply = { contract: supplierOf(hooks.contract, "contract"), attention: supplierOf(hooks.attention, "attention") };
+  for (const feature of ["contract", "attention"] as const) if (supply[feature] === "unclear") outgoing.warnings.push(unclearText(hooks[feature], feature, settings.host));
+  if (supply.attention !== "plugin") return;
+  state.attended = true;
+  await root.session.nativeAttention(ctx, "start", attentionCall());
+}
+
+async function run() {
+  // A lead spawn reserves what its task_name names and waits for its child under that child's exact path.
+  // A delegate's own spawns are not tracked.
+  if (name === "PreToolUse" && tool === SPAWN && !agentId) {
+    const taskName = typeof inputOf.task_name === "string" ? inputOf.task_name : "";
+    if (!taskName) return;
+    await withCore(event, async (core, ctx, _state, _save, root) => {
+      const agentPath = leadSpawnPath(taskName);
+      // A plan Kata could not give is not an empty one: a name that matches no item of it may still be one, so the spawn makes no item and runs untracked.
+      let text = "";
+      try {
+        const plan = (await core.todo.apply(ctx, "view", {}, { quiet: true }))?.view;
+        const known = !!plan && "phases" in plan && !plan.local && (await core.session.beforePrompt(ctx, { contract: false, inbox: false })).sections.plan !== undefined;
+        const matches = (plan && "phases" in plan ? plan.phases : []).flatMap((phase: any) => phase.tasks || []).some((item: any) => typeof item.ref === "string" && item.ref.replace(/[^a-z0-9]/g, "_") === taskName);
+        // A name that names no item becomes a `Kata task:` line, which the core turns into an item of that title when the child starts.
+        if (known) text = matches ? codexSpawnText(taskName) : trackFreeSpawns() ? `Kata task: ${taskName}` : "";
+        await root.tools.call(ctx, { startsChild: true });
+      } catch { text = ""; }
+      // Each hook is its own process: the spawns still waiting for their children are put back in force, so this one is refused an item one of them holds. The child binds under its exact path,
+      // the one key of the call; a spawn Codex rejected leaves a call replaced by the next of its path and dropped after a minute.
+      await root.delegates.replay();
+      const refusal = await root.delegates.reserve([text], agentPath);
+      if (refusal) deny(refusal);
+    });
+    return;
+  }
+
+  if (name === "SubagentStart") {
+    if (!agentId) return;
+    const agentPath = await rolloutAgentPath(event.transcript_path);
+    await withCore(event, async (core, ctx, _state, _save, root) => {
+      const text = agentPath ? root.delegates.spawnText(agentPath) : undefined;
+      if (agentPath) root.delegates.release(agentPath);
+      if (!root.delegates.agent(agentId)) {
+        // The spawn's reservation ended with the process that made it: the start decides from the call's text.
+        await root.delegates.start({ id: agentId, sessionId: agentId, leadSessionId: rootId, text: text ?? "", itemPhase: SPAWN_PHASE, untracked: text === undefined });
+      }
+      // A subagent's thread starts here: it holds nothing yet.
+      const prompt = await promptContext(core, ctx, root.session.ledger);
+      prompt.mark();
+      context("SubagentStart", prompt.text);
+    }, resetRecipient);
+    return;
+  }
+
+  // Codex reports no outcome, so a stop is an ended run.
+  if (name === "SubagentStop") {
+    if (!agentId) return;
+    await withCore(event, async (_core, _ctx, _state, _save, root) => {
+      const report = String(event.last_assistant_message || "").trim();
+      await root.delegates.exit(agentId, { outcome: "ended", report });
+    });
+    return;
+  }
+
+  if (name === "PreToolUse" && tool === "update_plan") {
+    if (agentId) return deny("Only the lead Codex session can replace the shared Kata plan.");
+    await withCore(event, async (core, ctx, state, _save, root) => {
+      const next = planOf(inputOf.plan);
+      if (!next) return;
+      const refusal = await core.todo.listRefusal(ctx, state.plans, next);
+      if (refusal) deny(refusal);
+      else root.session.ledger.progress();
+    });
+    return;
+  }
+
+  if (name === "PostToolUse" && tool === "update_plan") {
+    if (event.tool_response !== PLAN_UPDATED || agentId) return;
+    const next = planOf(inputOf.plan);
+    if (!next) return;
+    await withCore(event, async (core, ctx, state, save, root) => {
+      // The core takes its one-time lines for the lead when it builds the notice, and keeps that in its snapshot: until the answer that carries them is set, a hook cut off
+      // saves the entries as they were before, so the lines come again with the next result.
+      const held = structuredClone(ctx.sessionManager?.getBranch?.() ?? []) as typeof state.entries;
+      atDeadline.save = () => save(held);
+      try {
+        const notice = (await core.todo.result(ctx, next, { applies: true })).notice;
+        const section = (await core.session.beforePrompt(ctx, { contract: false, inbox: false })).sections.plan;
+        const inbox = await core.session.inboxDue(ctx, LEAD_RECIPIENT);
+        // The rendered plan, refs included, as a prompt carries it: sent now, so the next prompt has no news.
+        const plan = root.session.ledger.unsent(LEAD_RECIPIENT, [{ name: "plan", text: section, cleared: PLAN_CLEARED }]);
+        plan.mark();
+        inbox.mark();
+        atDeadline.save = () => save();
+        context("PostToolUse", [inbox.text, notice, plan.text].filter(Boolean).join("\n\n"));
+      } catch (error) {
+        // A failure after the notice took its lines is a cut-off too: the entries go back as they were, so the lines come again.
+        await save(held).catch(() => undefined);
+        throw error;
+      }
+    }, state => { state.plans = next; });
+    return;
+  }
+
+  if (name === "PreToolUse" && (tool === "Bash" || tool === "apply_patch")) {
+    await withCore(event, async (core, ctx, _state, _save, root) => {
+      if (agentId) await root.delegates.used(agentId);
+      const command = typeof inputOf.command === "string" ? inputOf.command : undefined;
+      // `apply_patch` carries its patch in `command`.
+      const patches = tool === "apply_patch" ? [inputOf.command, inputOf.patchText, inputOf.patch, inputOf.input].filter((patch): patch is string => typeof patch === "string").map(patch => ({ patch })) : [];
+      const guarded = tool === "Bash" ? command !== undefined && { shell: { command } } : { changes: patches };
+      const reason = guarded && await core.tools.refGuard(ctx, guarded);
+      if (reason) return deny(reason);
+      if (tool === "apply_patch" || !command) return;
+      try {
+        const rewritten = await core.shell.route(ctx, command, { cwd: event.cwd || process.cwd(), ...(agentId ? { delegate: agentId, lead: rootId } : {}) });
+        if (rewritten !== command) allow({ ...inputOf, command: rewritten });
+      } catch (error) { deny(error instanceof Error ? error.message : String(error)); }
+    });
+    return;
+  }
+
+  // Kata's MCP tools, under whatever server name Codex gives them: `mcp__<server>__kata_<verb>`.
+  if (name === "PreToolUse" && mcpVerb(tool)) {
+    await withCore(event, async (_core, ctx, _state, _save, root) => {
+      if (agentId) await root.delegates.used(agentId);
+      if (!agentId) return;
+      // A delegate's create, comment and notify go under its own teammate; the lead's calls are left as they are.
+      const routed = root.mcp.route(ctx, tool, inputOf, { delegate: agentId, lead: rootId });
+      if (routed && "input" in routed) allow(routed.input);
+    });
+    return;
+  }
+
+  if (name === "PostToolUse" && mcpVerb(tool)) {
+    await withCore(event, async (core, ctx, _state, _save, root) => {
+      // A reply that is not an object is an error as plain text: it carries no structure, so it never shows a server's shape, but a refusal that names `teammate` still teaches.
+      const reply = event.tool_response, response = asObject(reply);
+      const source = typeof reply === "string"
+        ? { content: [{ type: "text", text: reply }], structuredContent: undefined, isError: true }
+        : { content: response.content, structuredContent: response.structuredContent, isError: response.isError === true };
+      // Any caller's result shows what its server answers with.
+      root.mcp.learn(tool, source);
+      await core.tools.result(ctx, { mcp: tool, ...source });
+      if (bindsOrCloses(event)) await core.tools.idle(hookLeft(name, 2_500));
+      const inbox = await core.session.inboxDue(ctx, recipient);
+      inbox.mark();
+      context("PostToolUse", inbox.text);
+    });
+    return;
+  }
+
+  if (name === "PostToolUse" && (tool === "Bash" || tool === "apply_patch")) {
+    await withCore(event, async (core, ctx) => {
+      // Codex reports a Bash result as its output text alone, with no exit code (exitCode: null).
+      await core.tools.result(ctx, { ...tool === "Bash" && typeof inputOf.command === "string" ? { shell: { command: inputOf.command } } : {}, content: event.tool_response, details: { exitCode: null } });
+      // The core adopts a claim and tidies a close in the background; this process saves and ends, so it waits for that.
+      if (bindsOrCloses(event)) await core.tools.idle(hookLeft(name, 2_500));
+      const inbox = await core.session.inboxDue(ctx, recipient);
+      inbox.mark();
+      context("PostToolUse", inbox.text);
+    });
+    return;
+  }
+
+  if (name === "UserPromptSubmit" || name === "SessionStart") {
+    if (name === "SessionStart" && !agentId) await sessionStore().pruneSessions(rootId);
+    await withCore(event, async (core, ctx, state, save, root) => {
+      if (!agentId) { if (name === "UserPromptSubmit") core.session.input(); else root.session.ledger.progress(); }
+      // Whether Kata can serve this session, and Kata's contract hook is installed: the core owes the user the answer as a warning, which the hook's answer carries as its system message.
+      if (name === "SessionStart" && !agentId) {
+        // With the switch on, the plugin supplies a missing contract, so a missing hook is no problem to report.
+        await Promise.race([root.session.startupNotice(ctx, { hook: settings.on("contract") ? undefined : settings.host }).catch(() => undefined), new Promise(resolve => setTimeout(resolve, 1_500))]);
+        await decideSupply(root, ctx, state);
+      }
+      const notice = name === "SessionStart" ? await updatePlanNotice(state) : { text: "", mark: () => undefined };
+      const prompt = await promptContext(core, ctx, root.session.ledger, settings.on("contract") && state.supply?.contract === "plugin");
+      // The one-time lines the lead is owed (a delegate's finding, one that failed or ran untracked): told with the answer, never in a delegate's hooks.
+      const owed = await owedLines(core, ctx, save);
+      prompt.mark();
+      notice.mark();
+      owed.done();
+      context(name, [prompt.text, owed.text, notice.text].filter(Boolean).join("\n\n"));
+    }, (state, ledger) => { if (name === "SessionStart" && RESET_SOURCES.includes(String(event.source))) resetRecipient(state, ledger); });
+    return;
+  }
+
+  if (name === "Stop") {
+    const signal = hookSignal(name);
+    if (event.stop_hook_active === true) {
+      await withCore(event, async (core, ctx) => {
+        await core.session.settle(ctx, signal);
+      });
+      return;
+    }
+    await withCore(event, async (core, ctx, _state, save) => {
+      const reminder = await core.session.stop(ctx, assistantMessage(String(event.last_assistant_message ?? "")), { signal });
+      // Out of time before the turn could be judged: nothing is decided, and the next Stop tries again.
+      if (signal.aborted && !reminder) return;
+      if (reminder) {
+        const inbox = await core.session.inboxDue(ctx, recipient);
+        const owed = await owedLines(core, ctx, save);
+        inbox.mark();
+        owed.done();
+        output = { decision: "block", reason: [reminder, owed.text, inbox.text].filter(Boolean).join("\n\n"), ...(inbox.text ? { systemMessage: inbox.text } : {}) };
+      }
+      await save();
+    });
+    return;
+  }
+
+  // The chat was compacted: the model no longer holds what it was told, so the rules, plan and assignment go out again with the next prompt.
+  if (name === "PostCompact") {
+    await withCore(event, async () => undefined, resetRecipient);
+    return;
+  }
+
+  if (name === "SessionEnd") {
+    await withCore(event, async (core, ctx, state, _save, root) => {
+      // The attention the plugin started ends beside the session's own end, so a slow Kata does not take that end's share of the budget.
+      const attended = !agentId && state.attended;
+      if (attended) state.attended = undefined;
+      root.delegates.releaseAll();
+      await Promise.all([attended ? root.session.nativeAttention(ctx, "end", attentionCall()) : undefined, core.session.end(ctx, { resumable: true })]);
+    });
+  }
+}
+
+const guarded = () => (GUARDED_TOOLS as readonly string[]).includes(tool) || (!!agentId && (MCP_WRITES as readonly string[]).includes(mcpVerb(tool) ?? ""));
+
+// The answer slot: before any work starts it holds the fail-safe answer (a guarded tool refused, anything else no answer), and the work only replaces it.
+// There is one deadline timer. Whatever the work is stuck on (the state file, Kata, a lock), it saves what it can, gives up the lock, and prints what stands.
+const failSafe = () => name === "PreToolUse" && guarded()
+  ? specific("PreToolUse", { permissionDecision: "deny", permissionDecisionReason: "Kata hook ran out of time or failed; retry this operation so repository and delegate guards can run." })
+  : undefined;
+let decided = false, finished = false;
+const standing = () => output ?? (decided ? undefined : failSafe());
+
+// Prints the standing answer and ends the process once it has been written: an empty write does not wait for earlier output, so the exit waits on the answer's own write.
+async function finish(late: boolean, failure?: string): Promise<void> {
+  if (finished) return;
+  finished = true;
+  clearTimeout(timer);
+  if (late) {
+    // The save is bounded on its own. The lock is given up once the save has finished or failed; a save still running at the bound could rename after the next hook took the
+    // lock, so it is stopped (nothing is written after this) and the lock is left for that hook to reap: this process ends, and its process id is gone.
+    const within = (job: Promise<unknown> | undefined, ms: number) => Promise.race([(job ?? Promise.resolve()).then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
+    if (await within(atDeadline.save?.(), 150)) await within(atDeadline.release?.(), 100);
+    else atDeadline.freeze?.();
+    notes.push(failure !== undefined
+      ? `kata-codex: the ${name} hook failed: ${failure}; it tried to save what it had changed.\n`
+      : `kata-codex: the ${name} hook ran out of time; it tried to save what it had changed, and the Kata work still waiting was left.\n`);
+  }
+  const out = render(standing()), err = notes.join("");
+  const end = () => { if (out) process.stdout.write(out, () => process.exit(0)); else process.exit(0); };
+  if (err) process.stderr.write(err, end); else end();
+}
+const timer = setTimeout(() => { void finish(true); }, hookLeft(name, 600));
+
+// An error nobody caught ends the hook the same way a deadline does: with the standing answer, not with a silent exit 1.
+const described = (value: unknown) => value instanceof Error ? value.message : String(value);
+process.on("unhandledRejection", reason => { void finish(true, described(reason)); });
+process.on("uncaughtException", error => { void finish(true, described(error)); });
+
+await recordHook(name);
+try {
+  if (unreadable) {
+    notes.push(`kata-codex: the ${name || "hook"} input could not be read as JSON, so the hook did nothing.\n`);
+    if (name === "PreToolUse" && guarded()) deny("Kata hook could not read its input; retry this operation so repository and delegate guards can run.");
+  } else await run();
+}
+catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === "PreToolUse" && guarded()) deny("Kata hook unavailable; retry this operation so repository and delegate guards can run.");
+  else if (error instanceof LockTimeout) {
+    // Say what this hook did not do, since Kata never sees it.
+    notes.push(`kata-codex: skipped the ${name} hook${tool ? ` for ${tool}` : ""}${agentId ? " of a subagent" : ""}: another hook kept the session state locked for this hook's whole time budget, so Kata did not see it.\n`);
+  } else notes.push(`${message}\n`);
+}
+decided = true;
+await finish(false);

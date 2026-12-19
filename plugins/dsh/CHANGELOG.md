@@ -1,0 +1,224 @@
+# Changelog
+
+All notable changes to `@dangerboi/kata-dsh` are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package uses [semantic versioning](https://semver.org/spec/v2.0.0.html). Releases are tagged `dsh-v<version>`.
+
+## [Unreleased]
+
+## [0.6.0] - 2026-12-16
+
+### Changed
+
+#### Requirements
+
+- The fix named for a refused Kata build says to check out a release tag before `make install`: Kata 0.27.0 treats a build past a tag as a development build. Thanks to @salmonumbrella ([#440](https://github.com/Dangerboi/kata-plugin/issues/440)).
+
+### Fixed
+
+#### Plans
+
+- An automatic parent's `external` account for a child's `confirmed` evidence (a claim another teammate or author confirmed on an issue that sets `verify.required`) now names the claim's comment as well as the child; Kata takes a confirmed citation only on the claim's own issue, so the parent cannot cite it directly. Thanks to @salmonumbrella ([#435](https://github.com/Dangerboi/kata-plugin/issues/435)).
+- An automatic parent held open because a child was closed done without evidence (as Kata 0.27.0's web page and Board allow) now gets one comment naming that child and who closed it, so the `needs-review` label explains itself. Thanks to @salmonumbrella ([#441](https://github.com/Dangerboi/kata-plugin/issues/441)).
+- An automatic parent cites a child's Kata 0.27.0 `file` evidence as an external account naming the file and the hash the child recorded (an audit parent names it in its close message), where it called it evidence of an unknown type.
+
+#### Delegates
+
+- The line for a delegate that works in another project's folder says to create the issue without `--parent` also when Kata 0.27.0 refuses the link with `link_server_mismatch` or `relay_link_unsupported`, where it named only `federated_read_only`. Thanks to @salmonumbrella ([#436](https://github.com/Dangerboi/kata-plugin/issues/436)).
+- On Kata 0.27.0 and later, refusing to delegate or plan a ticket another name owns now names the owner and says that, if it was assigned to you on its Kata page (a local Kata only), `kata claim <ref>` (for a session with a teammate, `kata claim <ref> && kata meta set <ref> teammate <teammate>`) lets you take it. Thanks to @salmonumbrella ([#438](https://github.com/Dangerboi/kata-plugin/issues/438)).
+
+## [0.5.0] - 2026-12-15
+
+### Added
+
+#### Development
+
+- `bun run smoke:dsh` runs the working tree's plugin in a real headless dsh on a DeepSeek model against a throwaway Kata store and checks what its plan, subagent, inbox and start-line scenarios leave. It needs `DEEPSEEK_API_KEY`, is paid and does not run in CI.
+
+### Fixed
+
+#### Plans
+
+- A session that starts while Kata is unreachable no longer saves an empty plan over its saved one: the lead keeps its saved plan parent and tasks while the plugin retries reading that parent from Kata, and a subagent's report waits for that read instead of making a second plan parent.
+- While Kata's hub is unreachable, the plugin retries reading the held plan parent after 15 seconds, doubling up to 5 minutes, instead of on every call; `/kata status` retries at once and shows the plan parent as held.
+
+#### Delegates
+
+- A subagent that ran untracked and exited with its report not yet posted (the lead had no plan parent at that moment) is kept when the session ends, so a resumed session posts the report instead of losing it.
+
+## [0.4.0] - 2026-12-15
+
+### Changed
+
+#### Delegates
+
+- A reply or verdict notice names its author as `actor/teammate` and, when Kata 0.27 reports that the reply was written as a different teammate, adds ` (as <teammate>)`, so the lead can tell which delegate or verifier replied. Without that report, the text is unchanged.
+
+#### Plans
+
+- A `todo_write` item that names a ticket closed as a duplicate or as superseded now says which ticket replaced it ("already closed as duplicate of `<ref>`", "superseded by `<ref>`") and to name that one instead. It needs Kata 0.27 or later; any other close, and an older Kata, keep the earlier text.
+
+### Fixed
+
+#### Delegates
+
+- A subagent rollback's claim re-time waits the larger of 18 s and `KATA_HTTP_TIMEOUT` + 3 s (Kata's own 15 s claim budget, or that value, plus 3 s for its ref resolve and the process), up from 5 s. The wait is bounded so a slow hub does not hold the lead's settle queue longer; Kata may still be answering when it ends, and a re-time cut off before Kata answers is retried by the next settle, which re-reads first.
+
+#### Plans
+
+- A hub that cannot be reached (`federation_offline`, exit 7 since Kata 0.27) no longer turns the plan session-local while the local daemon answers. The todo tool does not retry: its result says Kata could not be reached (or may not have applied the list) and that the next todo_write reconciles it. Kata 0.24-0.26 return it with exit 1, which stays a plain failure.
+- Kata 0.27's `kata close … --confirmed <claim>`, `--refuted <claim>` and `--file <source>:<path>`, and `kata notify … --follow-up <date>`, are read with their values, so the value is no longer taken for the issue the command names.
+
+## [0.3.0] - 2026-12-12
+
+### Changed
+
+#### Contract
+
+- The plan rules and the refusals spell the close-as-wontfix command one way (`kata close <ref> --wontfix --message '…'`), and the rules say there is no blocked status, as the other hosts' do.
+
+#### Plans
+
+- A list that starts an item another session holds is refused with the task's holder, before anything is written to Kata, as on the other hosts.
+- The refusal of a list that disagrees with the plan, and the note that an item stays pending while a subagent holds it or before it starts, use the other hosts' sentences.
+
+#### Delegates
+
+- A subagent's shell command that assigns `KATA_AUTHOR`, `KATA_TEAMMATE` or `KATA_INBOX_USER` is refused even when it runs no Kata command, as in the other hosts.
+- The `work.attention_msg` a subagent's hand-back leaves on its issue is cut at 400 characters, as the plugin's other attention messages are.
+
+#### Status
+
+- The line dsh shows at start when Kata cannot be run, is too old or does not answer is the wording the other hosts use, naming the `executable` option and `KATA_DSH_EXECUTABLE` and the fix. When Kata does not answer and its release is also too old, the line names the outage first, as the other hosts do.
+
+### Removed
+
+#### Settings
+
+- The `todoTool` and `subagentTool` options are gone: the plugin's wording and its parsing of the list name dsh's `todo_write` and `subagent`, so another name never worked. A profile that sets either now gets the unknown-key warning at start.
+
+### Fixed
+
+#### Plans
+
+- The notice shown when Kata is unreachable and the plan stays local names `todo_write`, this host's own tool, where it said `todo`.
+- Each turn of yours starts the stop-reminder count again. It was never reset, so after three reminders a session was never reminded again; a reminder still waits for the lead to make progress or a prompt of yours since the last one.
+- `todo_write` keeps an item pending after its ticket's delegate lets go, until the list sends it pending and then in_progress again, as OpenCode's `todowrite` does, so a resent in_progress no longer clears the hand-back before the lead reviews it. A list that fails part-way also reports the `Kata:` lines of the changes that ran.
+
+#### Delegates
+
+- An issue a subagent of any host holds counts as held, so a plan task or ticket another host's subagent works is no longer offered to a delegate or closed over its head.
+- The refusal that gives a subagent the exact Kata command to run says that the plugin sets `KATA_AUTHOR`, the transcript variables, `--teammate`, `--workspace` and `--project` as needed, so a subagent no longer reports typing them as breaking its assignment's "no --as or KATA_AUTHOR".
+- A subagent the lead continues after a resume gets its Kata assignment again; before, its first step could run before the lead's delegate records were back, and it went on untracked.
+- A session's attention end on an issue with more than 1 MiB of comments (long delegate reports) now runs: the ownership check before it could not read the issue.
+- A shell command that sets `KATA_DB`, `KATA_AUTH_TOKEN` or `KATA_DAEMON` for its own Kata call is no longer rewritten to the plan's project, as one that sets `KATA_HOME`, `KATA_SERVER` or `KATA_DSN` already was.
+
+#### Inbox and attention
+
+- After a compaction, an unchanged inbox section is given to the model again on the next tool result that carries it, as the live inbox's delivered requests already were.
+- After a compaction, the requests the live inbox delivered before it are carried again in the inbox section, as on the other hosts; they stayed marked as told.
+
+## [0.2.0] - 2026-12-11
+
+### Added
+
+#### Install and update
+
+- kata-dsh is on npm as `@dangerboi/kata-dsh`: `dsh plugin --profile <profile> add @dangerboi/kata-dsh` installs it with its bundle layer, no checkout or build needed. The package holds the built plugin only. A checkout still installs as before.
+
+#### Status
+
+- `/kata status` names where each setting that differs from its default came from (`live inbox off (KATA_DSH_LIVE_INBOX)`, `executable=… (option)`) and adds a `warnings` row when a value is neither on nor off, when an option and a variable disagree, or when another host's variable is set while this host's own is not. Thanks to @salmonumbrella ([#323](https://github.com/Dangerboi/kata-plugin/issues/323)).
+- `/kata status` puts the fix beside each failing row (Kata that cannot be started, unreachable, below the minimum or unproven) and ends with `Next: <fix>` instead of `More: kata doctor` when a row failed. Thanks to @salmonumbrella ([#318](https://github.com/Dangerboi/kata-plugin/issues/318)).
+
+### Changed
+
+#### Settings
+
+- `KATA_REF_GUARD=block` reads as on, and a switch value that is neither on nor off is skipped and named in `/kata status`. An option holding an unreadable value no longer hides a readable variable, and an option that spells on no longer beats `KATA_REF_GUARD=off`. Thanks to @salmonumbrella ([#328](https://github.com/Dangerboi/kata-plugin/issues/328)).
+
+#### Plans
+
+- A plan task's Kata issue has no body unless the item gives one; its parent and phase are in the issue's links and `todo.phase`. Thanks to @salmonumbrella ([#383](https://github.com/Dangerboi/kata-plugin/issues/383)).
+
+#### Delegates
+
+- A report the plugin posts for a subagent is posted whole, no longer cut at 4000 characters: one over 8,000 characters reaches Kata on stdin, and only a report past 160,000 characters (near Kata's 1 MiB request limit) is cut.
+
+#### Status
+
+- `/kata status` leaves out the `contract source` segment when the plugin supplies no contract.
+
+### Fixed
+
+#### Settings
+
+- `off`, `0`, `false` or `no` as the debug file turns diagnostics off instead of writing to a file of that name. Thanks to @salmonumbrella ([#342](https://github.com/Dangerboi/kata-plugin/issues/342)).
+
+#### Plans
+
+- A folder whose `.kata.toml` names its project only by the legacy `identity` key, with a missing or blank `[project] name`, now counts as that project, as it does for Kata: the identity's last `/`- or `:`-separated segment.
+- A ref inside a word of a non-ASCII project name (`ükata#abcd` when a project `kata` exists) is no longer read as a `kata` ref.
+- A `todo_write` list reaches Kata only after dsh's tool stored it: a call the user denies, a guard refuses or the tool rejects no longer leaves tasks or a parent issue in Kata.
+
+#### Delegates
+
+- A spawn whose text marks the session's plan parent as its task (`task: <parent>`) no longer runs untracked without a word: the lead is told the parent can't be delegated, and the delegate is told it is the lead's plan parent, to read and not close. Thanks to @salmonumbrella ([#384](https://github.com/Dangerboi/kata-plugin/issues/384)).
+
+## [0.1.0] - 2026-12-09
+
+First release, contributed by @salmonumbrella ([#205](https://github.com/Dangerboi/kata-plugin/pull/205)).
+
+### Added
+
+#### Requirements
+
+- dsh 0.2.3-alpha.3 or later below every 0.3.0 release (dsh refuses a plugin whose `engines.dsh` range excludes it), and Kata 0.24.0 or later.
+
+#### Install and update
+
+- The Kata plugin for the DeepSeek Harness (dsh), built on the shared Kata core. dsh loads the built `lib/kata.js`; the package declares its bundle layer, so `dsh plugin --profile <profile> add <path to plugins/dsh>` installs it from a checkout (build it first with `bun run build`; there is no npm package).
+
+#### Settings
+
+- An option the plugin does not know, or a value of the wrong kind, is reported at start and in a `warnings` row of `/kata status`; the `contract` option takes `off`, `0` and `no` as well as `false`.
+
+#### Contract
+
+- The Kata contract as a system-prompt section, and the plan as a message at the start of a turn (again after a compaction that succeeded).
+
+#### Plans
+
+- dsh's own `todo_write` is checked against the Kata plan before it runs, and an allowed list makes its changes in Kata: new items become issues under the session's automatic parent or the `ref` setting, and started items are claimed. An item is sent `completed` only after its issue is closed in Kata, because dsh items carry no evidence; a list that disagrees with the plan is refused with the Kata command to run instead.
+- Plan state, accepted lists and delegates are kept in dsh's storage domain `kata_dsh`, so a resumed session carries on. A stored record the plugin cannot read is skipped and left in storage, counted in one line at start; it does not stop the plugin.
+- After a lead's context is compacted (dsh's `compaction/end`), its next step carries the plan again; a subagent that holds an issue gets its assignment again. A compaction that failed changes nothing.
+- A session whose end dsh's exit cuts short is finished by the next start, whether or not work is owed. A plugin that loads again while sessions are live leaves them running and takes them up, with their running subagents; a subagent that ended meanwhile is settled as aborted, as for any resumed lead; a child that is still running is not settled.
+- The stop reminder and the advice in refusals name what `todo_write` can do: close an item with `kata close` and evidence, close it as wontfix with a reason, record a wait with `kata comment`, or keep it in the list. They no longer tell the model to block or drop an item, which the tool cannot do.
+
+#### Delegates
+
+- The lead's `subagent` calls bind to the plan item or ticket they name, through the child dsh names in its `subagent/catalog` event. The subagent gets its assignment at its first step, its hand-back comes from its `send_message` to the lead or its last answer, and the lead's turn end settles it as on the other hosts.
+- A subagent's Kata command without its teammate and assignment is refused with the exact command to run, since dsh does not let a plugin change a tool's arguments. Identity assignments and `--as` are refused.
+- A subagent's last `send_message` to the lead is its report only when no tool call of its own and no claim of an inbox message came after it. A child the lead already tracks and continues later binds at once, and the exit its earlier run recorded is taken back.
+
+#### Inbox and attention
+
+- The inbox at each step, and session attention (written under Kata's `pi` harness name).
+
+#### Repository content
+
+- The ref guard refuses writes, edits and Git messages that put a Kata ref the session works into the repository.
+
+#### Status
+
+- `/kata status` and `/kata inbox`. The plugin says what it cannot do on dsh's stderr, in `[kata]` lines: the first lead writes one line at start (the first problem with its fix, or `ready`), and a step that fails writes one line per kind of step. `debugFile` still gets every error.
+
+#### Development
+
+- The plugin is typechecked against the `@deepseek-ai` packages at exactly dsh 0.2.3-alpha.4, the dsh it was tested on; its built `lib/kata.js` imports none of them.
+
+[Unreleased]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.6.0...HEAD
+[0.6.0]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.5.0...dsh-v0.6.0
+[0.5.0]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.4.0...dsh-v0.5.0
+[0.4.0]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.3.0...dsh-v0.4.0
+[0.3.0]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.2.0...dsh-v0.3.0
+[0.2.0]: https://github.com/Dangerboi/kata-plugin/compare/dsh-v0.1.0...dsh-v0.2.0
+[0.1.0]: https://github.com/Dangerboi/kata-plugin/releases/tag/dsh-v0.1.0

@@ -1,0 +1,152 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.5.0] - 2026-12-16
+
+### Changed
+
+#### Requirements
+
+- The fix named for a refused Kata build says to check out a release tag before `make install`: Kata 0.27.0 treats a build past a tag as a development build. Thanks to @salmonumbrella ([#440](https://github.com/Dangerboi/kata-plugin/issues/440)).
+
+### Fixed
+
+#### Plans
+
+- An automatic parent's `external` account for a child's `confirmed` evidence (a claim another teammate or author confirmed on an issue that sets `verify.required`) now names the claim's comment as well as the child; Kata takes a confirmed citation only on the claim's own issue, so the parent cannot cite it directly. Thanks to @salmonumbrella ([#435](https://github.com/Dangerboi/kata-plugin/issues/435)).
+- An automatic parent held open because a child was closed done without evidence (as Kata 0.27.0's web page and Board allow) now gets one comment naming that child and who closed it, so the `needs-review` label explains itself. Thanks to @salmonumbrella ([#441](https://github.com/Dangerboi/kata-plugin/issues/441)).
+- An automatic parent cites a child's Kata 0.27.0 `file` evidence as an external account naming the file and the hash the child recorded (an audit parent names it in its close message), where it called it evidence of an unknown type.
+
+#### Delegates
+
+- The line for a delegate that works in another project's folder says to create the issue without `--parent` also when Kata 0.27.0 refuses the link with `link_server_mismatch` or `relay_link_unsupported`, where it named only `federated_read_only`. Thanks to @salmonumbrella ([#436](https://github.com/Dangerboi/kata-plugin/issues/436)).
+- On Kata 0.27.0 and later, refusing to delegate or plan a ticket another name owns now names the owner and says that, if it was assigned to you on its Kata page (a local Kata only), `kata claim <ref>` (for a session with a teammate, `kata claim <ref> && kata meta set <ref> teammate <teammate>`) lets you take it. Thanks to @salmonumbrella ([#438](https://github.com/Dangerboi/kata-plugin/issues/438)).
+
+## [0.4.0] - 2026-12-15
+
+### Fixed
+
+#### Plans
+
+- While Kata's hub is unreachable, the plugin retries reading the held plan parent after 15 seconds, doubling up to 5 minutes, instead of on every call; `/kata status` retries at once and shows the plan parent as held.
+- A session that starts while Kata is unreachable no longer saves an empty plan over its saved one: the lead keeps its saved plan parent and tasks while the plugin retries reading that parent from Kata, and a subagent's report waits for that read instead of making a second plan parent.
+
+#### Delegates
+
+- A child started while the lead is unbound now binds the lead first, so it can get the lead's stored plan parent instead of none.
+- A subagent that names no plan item and stops after the sidecar restarted now has its final report posted on the plan parent by its own stop, when the lead's session binds within the stop's wait.
+  - A bind that fails leaves the report for the lead's next event; one that runs past the wait goes on in the sidecar and posts the report when it ends.
+- An untracked subagent's report still waiting for the lead's plan parent is now posted when the lead's session ends, where it waited for a lead event that might never come.
+  - A subagent that stops while or after its lead's session ends has its exit recorded and its report posted the same way; the session stays ended. Before, its stop was dropped.
+
+## [0.3.0] - 2026-12-15
+
+### Changed
+
+#### Delegates
+
+- A reply or verdict notice names its author as `actor/teammate` and, when Kata 0.27 reports that the reply was written as a different teammate, adds ` (as <teammate>)`, so the lead can tell which delegate or verifier replied. Without that report, the text is unchanged.
+- A child's Kata MCP claim, close and other issue writes now go under its teammate on Kata 0.27.0 and later; on an older Kata they run as written; a server that refuses the field on them (a `kata mcp` older than the CLI) is left alone for those writes for 10 minutes, then tried again, so a server restarted on a newer Kata gets it back (one still old refuses the writes sent before its refusal is learned again); its create, comment and notify keep it throughout.
+
+#### Plans
+
+- A `todo_list` item that names a ticket closed as a duplicate or as superseded now says which ticket replaced it ("already closed as duplicate of `<ref>`", "superseded by `<ref>`") and to name that one instead. It needs Kata 0.27 or later; any other close, and an older Kata, keep the earlier text.
+
+### Fixed
+
+#### Delegates
+
+- A child rollback's claim re-time waits the larger of 18 s and `KATA_HTTP_TIMEOUT` + 3 s (Kata's own claim budget plus 3 s), up from 5 s; one cut off before Kata answers is retried by the next settle, which re-reads first.
+
+#### Plans
+
+- A hub that cannot be reached (`federation_offline`, exit 7 since Kata 0.27) no longer turns the plan session-local while the local daemon answers. The line saying Kata did not take a change to the plan names the hub and says whether the next change tries again. Kata 0.24-0.26 return it with exit 1, which stays a plain failure.
+- Kata 0.27's `kata close … --confirmed <claim>`, `--refuted <claim>` and `--file <source>:<path>`, and `kata notify … --follow-up <date>`, are read with their values, so the value is no longer taken for the issue the command names.
+
+## [0.2.0] - 2026-12-12
+
+### Added
+
+#### Settings
+
+- A key of `plugins.entries.kata.settings` the sidecar does not read shows as a warning in `/kata status` (`X is not an option; did you mean Y?`), where it was ignored without a word.
+
+### Changed
+
+#### Settings
+
+- A bare `kata` in the `terminal` commands is no longer rewritten to the configured executable, as in the other hosts: the setting names the Kata the plugin itself runs.
+
+#### Contract
+
+- The first prompt after an update sends the contract, rules and plan once more: the record of what the model holds is kept in a new shape.
+
+#### Plans
+
+- A plan that becomes empty sends the lead one line saying so, once; before, the lead kept the last plan it was shown.
+- `completed` on the last open item that names a ticket is accepted while the ticket is open, as on oh-my-pi: the ticket stays open until the agent closes it once its work is reviewed and merged. It was refused until the ticket was closed.
+
+#### Delegates
+
+- The `work.attention_msg` a `delegate_task` child's hand-back leaves on its issue is cut at 400 characters, as the plugin's other attention messages are.
+
+#### Display
+
+- A warning the core raises for the user is told to the lead once, and at most ten are kept, so one raised again at every event is no longer repeated; before, every one was queued.
+
+#### Saved state
+
+- The plugin data folder no longer keeps every session: an ended session's file and routes are deleted once nothing has written them for 7 days, any session's after 30. A subagent's start appends its route to `routes.jsonl` instead of rewriting `routes.json`.
+- A session file that cannot be parsed is moved aside (`<id>.json.corrupt-<time>`, removed after 30 days) and the session starts again; before, the sidecar logged it and overwrote the file.
+
+### Fixed
+
+#### Plans
+
+- The notice shown when Kata is unreachable and the plan stays local names `todo_list`, this host's own tool, where it said `todo`.
+- Each prompt starts the stop-reminder count again. It was never reset, so after three reminders a session was never reminded again; a reminder still waits for the session to do some work, or a prompt of yours, since the last one.
+- A prompt or a todo_list result is dropped as late by the wait the shim sends with the request, where the sidecar assumed 9 seconds against the shim's 10.
+- A close the plugin itself runs (a dropped item's `wontfix`, a hand-back close) records the Hermes session, as a close the model makes does.
+
+#### Delegates
+
+- An issue a subagent of any host holds counts as held, so a plan task or ticket another host's subagent works is no longer offered to a delegate or closed over its head.
+- A session's attention end on an issue with more than 1 MiB of comments (long delegate reports) now runs: the ownership check before it could not read the issue.
+- A Kata call may print up to 256 MiB, where it was 64 MiB, so a plan parent whose delegate reports outgrow that is still read.
+- A shell command that sets `KATA_DB`, `KATA_AUTH_TOKEN` or `KATA_DAEMON` for its own Kata call is no longer rewritten to the plan's project, as one that sets `KATA_HOME`, `KATA_SERVER` or `KATA_DSN` already was.
+- A subagent's `kata_create`, `kata_comment` or `kata_notify` on another server that only has Kata's tool names no longer gets a `teammate` added: a server is Kata's by the shape of the results it gave, as in the other hosts.
+
+#### Inbox and attention
+
+- The lead's own `kata inbox` in a `terminal` command reads the inbox address its session derived, as in the other hosts.
+
+#### Status
+
+- `/kata` answers `Kata could not answer /kata: <reason>` when it fails, where Hermes showed "Kata did not answer /kata in time".
+
+## [0.1.0] - 2026-12-11
+
+### Added
+
+- A Kata plugin for Hermes Agent 1.0.2 and later: a Python shim that forwards Hermes's plugin hooks to a Node sidecar running the shared Kata core, one sidecar per profile. Turn it on per profile with `plugins.enabled`; `tracking` (or `KATA_HERMES_TRACKING`) turns it off.
+- Each lead session's prompt carries Kata's contract (unless Kata's own `pre_llm_call` hook supplies it), the plan and the inbox, each only when it changed since it was last given, and everything again after a context compression. An inbox request that arrives mid-turn is added after the next tool result.
+- A turn's end settles the session's Kata work; a reminder of open items waits for the next prompt, at most three per session. A session's end (CLI exit, `/new`, gateway reset, the exit of a `hermes -z` run, a cron run's end) closes its automatic plan parent.
+- `delegate_task` children get Kata's untracked-delegate assignment, and their reports and exits reach the lead's record.
+- The lead's `todo_list` is mirrored into Kata: each item is an issue under one plan parent, and an item others name as their parent is a phase heading.
+- Completing an item whose issue is open, or leaving an open item out, is refused with what to do; `cancelled` closes the issue as wontfix.
+- An item whose content changes under its id renames its issue, and two items with the same content are two issues.
+- A lead's `delegate_task` binds each child to the plan item its goal names (in quotes, or by ref); the child's `kata` commands and Kata MCP calls run under its own teammate, its own `todo_list` is checked against its assignment, and its summary and status settle its record when its batch ends.
+- A lead's `kata close` records the Hermes session for its transcript; a `terminal`, `write_file` or `patch` call that would put a Kata ref into the repository is refused.
+- A lead session starts Kata attention on the issue it works when Kata's hermes harness supports it, and ends it with the session; with Kata's own attention hooks approved, the plugin leaves `KATA_REF`'s attention to them, except in cron and one-shot runs, which Kata's hooks never end. `/kata status` says who writes it, or why nobody does.
+- With Kata's own hermes hooks installed, the plugin still gives the contract when Hermes runs outside a Kata workspace: Kata's hook gives none there, and Hermes 1.0.2 runs CLI and one-shot sessions in a gateway started in its own folder.
+- `cron`, `gateway` or `kanban` set to false (or `KATA_HERMES_CRON`, `KATA_HERMES_GATEWAY`, `KATA_HERMES_KANBAN` set to `0`) leaves that kind of session and its subagents untracked; a kanban worker without `KATA_REF` keeps its own `todo_list` and subagents out of Kata.
+- `/kata`, `/kata inbox` and `/kata refresh` in the lead session; `/kata status` names where each setting, `tracking` and `node` included, came from.
+- When Node is missing or the sidecar keeps exiting, the lead's next prompt says why once, and `/kata` says it too.
+
+[Unreleased]: https://github.com/Dangerboi/kata-plugin/compare/hermes-v0.5.0...HEAD
+[0.5.0]: https://github.com/Dangerboi/kata-plugin/compare/hermes-v0.4.0...hermes-v0.5.0
+[0.4.0]: https://github.com/Dangerboi/kata-plugin/compare/hermes-v0.3.0...hermes-v0.4.0
+[0.3.0]: https://github.com/Dangerboi/kata-plugin/compare/hermes-v0.2.0...hermes-v0.3.0
+[0.2.0]: https://github.com/Dangerboi/kata-plugin/compare/hermes-v0.1.0...hermes-v0.2.0
+[0.1.0]: https://github.com/Dangerboi/kata-plugin/releases/tag/hermes-v0.1.0
