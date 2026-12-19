@@ -9818,7 +9818,7 @@ function createAttention(deps) {
       if (mode === "start" && session.hostRef && platform.pid > 0) {
         const daemon = await locateDaemon(kata.run, job, session.hostCwd, deps.httpTimeout());
         if (daemon) {
-          const identity = JSON.stringify({ ref: session.hostRef.trim(), daemon, cwd: session.hostCwd });
+          const identity = JSON.stringify({ ref: session.hostRef.trim(), cwd: session.hostCwd });
           platform.env.set(HOST_MARKER, session.marker = JSON.stringify({ pid: platform.pid, identity }));
         }
       }
