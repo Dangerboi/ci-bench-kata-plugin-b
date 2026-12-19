@@ -318,3 +318,4 @@ try {
   if (!process.exitCode) rmSync(root, { recursive: true, force: true });
   console.log(`Default Kata home canary unchanged. ${process.exitCode ? `Isolated test root kept for inspection: ${root}` : "Isolated test root removed."}`);
 }
+// The runner is part of this change, so every test file runs and each lands in its usual slice.
