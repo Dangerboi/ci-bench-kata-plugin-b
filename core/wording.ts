@@ -384,7 +384,6 @@ export function listRules(w: ListWords, lead: boolean): string {
 		`- ${RULES.contract(`a ${w.item}`, "The plugin creates and claims the issues of your list", "`kata create` or `kata claim`", false)}`,
 		...(lead && w.parent ? [`- Plan parent: ${RULES.parent(w.parent)}`] : []),
 		...(delegate ? [`- ${delegate}`] : []),
-		`- There is no blocked status. To record a wait, run \`kata comment <ref> --body-stdin <<'EOF'\`, then what you wait for, then a line holding only \`EOF\`; leave the ${w.item} as it is.`,
 		RULES.refusal,
 	].join("\n");
 }

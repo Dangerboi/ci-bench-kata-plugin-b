@@ -9,5 +9,4 @@ Your task.md checklist is mirrored into Kata: each task is a Kata issue under on
 - The plugin creates and claims the issues of your list: never run `kata create` or `kata claim` for a task, despite the Kata contract. Everything else in Kata follows the contract.
 - Plan parent: before the first task.md, run `kata claim <ref>` (alone or with only `&&` commands after it) for the Kata issue the plan serves (search for it first). KATA_REF, if set, wins; else the session's parent or a new one.
 - Delegate: put the work in the list and name its item in the subagent's task text by its exact title in quotes or its ref, else the subagent is untracked. A bound subagent closes its own issue unless the subagent's task text says "leave the Kata issue open".
-- There is no blocked status. To record a wait, run `kata comment <ref> --body-stdin <<'EOF'`, then what you wait for, then a line holding only `EOF`; leave the task as it is.
 A refusal says what to do next: follow it.
