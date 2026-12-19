@@ -1,5 +1,5 @@
 // docs/explanation/limits.md says what each bound means for a host.
-// omp 19.4.0's fixed time budget for a `before_agent_start` handler.
+// omp 19.4.0 gives a `before_agent_start` handler a fixed 30 s budget.
 const OMP_HANDLER_BUDGET_MS = 30_000;
 const DELEGATE_PROMPT_MS = 3000;
 const REF_GUARD_MS = 2000;
