@@ -101,7 +101,7 @@ test("a ticket item closed as a duplicate or superseded names the ticket that re
   await kata(["close", wont, "--wontfix", "--message", "Decided against it, since the change would break the public interface for no gain here.", "--json"]);
   const duplicate = textOf(await app.call({ op: "append", items: [`${dup}: late step`] }));
   const plain = (ref: string) => `${ref} is already closed, and the plugin never reopens a ticket`;
-  if (testKataMeets("0.27.0")) expect(duplicate).toContain(`${dup} is already closed as duplicate of ${target}; name ${target} as the ticket instead`);
+  if (testKataMeets("0.27.0")) expect(duplicate).toContain(`${dup} is already closed as duplicate of ${target}; name ${sup} as the ticket instead`);
   else { expect(duplicate).toContain(plain(dup)); expect(duplicate).not.toContain("as the ticket instead"); }
   const superseded = textOf(await app.call({ op: "append", items: [`${sup}: late step`] }));
   if (testKataMeets("0.27.0")) expect(superseded).toContain(`${sup} is already closed as superseded by ${target}; name ${target} as the ticket instead`);
