@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+#### Hotfixes
+
+- A hook that Hermes calls with no session id no longer starts the sidecar.
+
 ## [0.5.0] - 2026-12-16
 
 ### Changed
