@@ -1,5 +1,6 @@
 name: Kata compatibility
 
+# Runs for every pull request and every push to main.
 on:
   pull_request:
   # A push to main runs every test file (no pull request base, so no selection): it catches what a pull request's
