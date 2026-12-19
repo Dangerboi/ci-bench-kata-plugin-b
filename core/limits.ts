@@ -143,3 +143,6 @@ export const kataWait = (limit: number, httpTimeout: string | undefined): number
 
 /** The wait for a `kata claim`: Kata's budget is any `KATA_HTTP_TIMEOUT` that is set (else 15 s), and it resolves the ref under the request budget before that starts, so Kata may still be answering when the wait ends; the wait only bounds how long a slow hub holds the lead's settle queue, and is the larger of `claimMs` (18 s) and that value + 3 s (not capped at `httpWaitCapMs`). */
 export const claimWait = (httpTimeout: string | undefined): number => Math.max(LIMITS.claimMs, (goDurationMs(httpTimeout) ?? 0) + 3000);
+
+// The names of the limits, for diagnostics.
+export const LIMIT_NAMES: readonly string[] = Object.keys(LIMITS).length;

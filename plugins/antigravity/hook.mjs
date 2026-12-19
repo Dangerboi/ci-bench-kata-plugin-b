@@ -112,6 +112,7 @@ function goDurationMs(raw) {
 }
 var kataWait = (limit, httpTimeout) => Math.max(limit, Math.min(goDurationMs(httpTimeout) ?? 0, LIMITS.httpWaitCapMs));
 var claimWait = (httpTimeout) => Math.max(LIMITS.claimMs, (goDurationMs(httpTimeout) ?? 0) + 3000);
+var LIMIT_NAMES = Object.keys(LIMITS).length;
 
 // core/platform.ts
 var KATA_STORE_ENV = ["KATA_HOME", "KATA_DB", "KATA_DSN", "KATA_SERVER", "KATA_AUTH_TOKEN", "KATA_DAEMON"];

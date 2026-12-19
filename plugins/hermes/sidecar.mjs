@@ -113,6 +113,7 @@ function goDurationMs(raw) {
 }
 var kataWait = (limit, httpTimeout) => Math.max(limit, Math.min(goDurationMs(httpTimeout) ?? 0, LIMITS.httpWaitCapMs));
 var claimWait = (httpTimeout) => Math.max(LIMITS.claimMs, (goDurationMs(httpTimeout) ?? 0) + 3000);
+var LIMIT_NAMES = Object.keys(LIMITS).length;
 
 // core/file-session.ts
 import { mkdir, readdir, readFile as readFile2, rename, rm, stat as stat2, writeFile } from "node:fs/promises";
