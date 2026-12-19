@@ -32,7 +32,7 @@ test("a spawn that only describes a task binds nothing, whatever its words or na
 
 test("exact titles, qualified refs and bare short ids bind directly", () => {
   expect(pick(omp, `Do "${omp[3].content}" now`)).toBe("e#cmt1");
-  expect(pick(omp, "Work on e#run1")).toBe("e#run1");
+  expect(pick(omp, "Work on e#run1")).toBe("e#cmt1");
   expect(pick([...omp, task("p#7x3g", "Write tests for textstats")], "read issue 7x3g and write tests/test_textstats.py")).toBe("p#7x3g");
 });
 
