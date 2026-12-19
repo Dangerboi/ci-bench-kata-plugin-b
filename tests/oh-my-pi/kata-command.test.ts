@@ -1,0 +1,197 @@
+import { afterEach, expect, test } from "bun:test";
+import { eventually, realKata, unique } from "../support/kata-fixture";
+import { ompHost, setPluginSettings } from "./omp-host";
+import { TRANSCRIPT_ENV } from "../../core/platform";
+import { daemonUnavailable } from "../support/kata-errors";
+
+// `/kata status|inbox` wiring in omp against a real Kata. The text of the status and inbox views is tested in tests/core/session-status.test.ts.
+// pi's wiring is in tests/pi/pi-kata-command.test.ts, Claude Code's in tests/claude-code/claude-ui.test.ts.
+
+const store = realKata({ prefix: "kcmd", author: "v2-builder", project: "omp-v2-kcmd", adopt: true });
+const { scratch, cwd, run, kata } = store;
+const apps: { event: (name: string, data?: any, ctx?: any) => Promise<any> }[] = [];
+afterEach(async () => { for (const app of apps.splice(0)) await app.event("session_shutdown"); });
+
+function omp(options: { agent?: object; live?: boolean; whoami?: object } = {}) {
+	const sid = `kcmd-${unique()}`, statuses: [string, string | undefined][] = [];
+	const outage = { down: false };
+	const app = ompHost({ run: (args, opts) => run(args, opts.cwd, opts.timeout, undefined, opts.input), before: (args: string[]) => outage.down ? daemonUnavailable() : options.whoami && args[0] === "whoami" ? { code: 0, stdout: JSON.stringify(options.whoami), stderr: "" } : undefined, cwd, sid, sessionFile: `${scratch}/${sid}.jsonl`, agent: options.agent, ...options.live && { sendUserMessage: () => {} },
+		afterEvent: () => { for (const key of TRANSCRIPT_ENV) delete process.env[key]; } });
+	Object.assign(app.ctx, { hasUI: true });
+	app.ctx.ui.setStatus = (key: string, value: string | undefined) => statuses.push([key, value]);
+	apps.push(app);
+	const command = (args: string, ctx: any = app.ctx) => app.commands.get("kata").handler(args, ctx);
+	const notes = () => app.notices.filter((n: any[]) => n[1] === "info").map((n: any[]) => String(n[0]));
+	return { ...app, statuses, outage, command, notes };
+}
+
+test("omp /kata status answers for the person and draws nothing", async () => {
+	process.env.KATA_INBOX_USER = "v2-builder/omp-lead";
+	const app = omp();
+	expect(app.commands.has("kata")).toBe(true);
+	await app.event("session_start");
+	const parent = await app.init(["Status task"]);
+	await app.event("before_agent_start", { systemPrompt: ["base"] });
+	await app.command("");
+	const status = app.notes().at(-1)!;
+	const rows = Object.fromEntries(status.split("\n").map(line => [line.slice(0, 11).trim(), line.slice(11)]));
+	expect(rows.actor).toBe("v2-builder");
+	expect(rows.inbox).toContain("v2-builder/omp-lead");
+	expect(rows.refs).toBe(parent);
+	expect(status).not.toContain("Kata unavailable");
+	expect(app.statuses).toEqual([]);
+});
+
+test("omp /kata status says Kata is unavailable when Kata stops mid-session", async () => {
+	const app = omp();
+	await app.event("session_start");
+	await app.init(["Outage task"]);
+	await app.command("status");
+	expect(app.notes().at(-1)).not.toContain("Kata unavailable");
+	app.outage.down = true;
+	await app.command("status");
+	expect(app.notes().at(-1)).toMatch(/^workspace  .* \(Kata unavailable: /);
+	app.outage.down = false;
+	await app.command("status");
+	expect(app.notes().at(-1)).not.toContain("Kata unavailable");
+});
+
+test("omp /kata inbox shows the trusted inbox without changing the next prompt", async () => {
+	const address = "v2-builder/omp-inbox";
+	process.env.KATA_INBOX_USER = address;
+	const app = omp();
+	await app.event("session_start");
+	const ref = await store.issue(`Inbox ${unique()}`);
+	await kata(["notify", ref, "--to", address, "--message", "kcmd-ping-4410", "--json"]);
+	// The inbox rides in the hidden kata-prompt message, not the system prompt.
+	const section = async () => {
+		const result = await app.event("before_agent_start", { systemPrompt: ["base"] });
+		return [...(result?.systemPrompt ?? []), result?.message?.content ?? ""].join("\n");
+	};
+	let prompt = "";
+	await eventually(async () => (prompt = await section()).includes("kcmd-ping-4410"), true);
+	await app.command("inbox"); await app.command("inbox");
+	expect(app.notes().at(-1)).toStartWith(`Kata inbox for "${address}"`);
+	expect(app.notes().at(-1)).toContain("shown here only");
+	expect(app.notes().at(-1)).toContain("kcmd-ping-4410");
+	expect(await section()).toBe(prompt);
+	await kata(["notify", ref, "--to", address, "--clear", "--json"]);
+});
+
+test("a sub-agent omp context gets no /kata answer", async () => {
+	const app = omp({ agent: { kind: "sub", id: "sub-1" } });
+	await app.event("session_start");
+	await app.event("before_agent_start", { systemPrompt: ["base"] });
+	await app.command("status");
+	expect(app.notes()).toHaveLength(1);
+	expect(app.notes()[0]).toContain("main session");
+});
+
+test("omp /kata status shows a failed contract fetch's reason and the custom source it was read from", async () => {
+	process.env.KATA_CONTRACT_SOURCE = "missing-folder-source";
+	const sid = `kcmd-${unique()}`;
+	const app = ompHost({ run: (args, opts) => run(args, opts.cwd, opts.timeout, undefined, opts.input), before: (args: string[]) => args[0] === "agent-contract-hook" ? { code: 1, stdout: "", stderr: "hook broke" } : undefined, cwd, sid, sessionFile: `${scratch}/${sid}.jsonl`,
+		afterEvent: () => { for (const key of TRANSCRIPT_ENV) delete process.env[key]; } });
+	apps.push(app);
+	await app.event("session_start");
+	await app.contractReady;
+	await app.commands.get("kata").handler("", app.ctx);
+	const status = app.notices.filter((n: any[]) => n[1] === "info").map((n: any[]) => String(n[0])).at(-1)!;
+	const contract = status.split("\n").find(line => line.startsWith("contract"))!;
+	expect(contract).toContain("missing-folder-source");
+	expect(contract).toContain("hook broke");
+	expect(status).toContain("contract source missing-folder-source");
+});
+
+test("omp /kata status shows the stored live inbox and ref guard settings", async () => {
+	process.env.KATA_INBOX_USER = "v2-builder/status-settings";
+	const settingsLine = async (stored: object) => {
+		setPluginSettings(() => stored);
+		const app = omp({ live: true });
+		await app.event("session_start");
+		await app.command("status");
+		return app.notes().at(-1)!.split("\n").find(line => line.startsWith("settings"))!;
+	};
+	expect(await settingsLine({ liveInbox: true, refGuard: "off" })).toMatch(/ref guard off \(option\).*live inbox on/);
+	expect(await settingsLine({ liveInbox: false, refGuard: "block" })).toMatch(/ref guard on.*live inbox off \(option\)/);
+});
+
+const statusRows = async (app: ReturnType<typeof omp>) => {
+	await app.command("status");
+	return Object.fromEntries(app.notes().at(-1)!.split("\n").map(line => [line.slice(0, 11).trim(), line.slice(11)]));
+};
+
+test("omp /kata status names the project of a bound folder before any plan exists", async () => {
+	const app = omp();
+	await app.event("session_start");
+	expect((await statusRows(app)).workspace).toMatch(/ \(project omp-v2-kcmd\)$/);
+});
+
+test("omp /kata status keeps the local actor unconfirmed when whoami names no daemon actor, asks Kata for it, and drops the note once a plan has confirmed it", async () => {
+	const app = omp();
+	await app.event("session_start");
+	expect((await statusRows(app)).actor).toContain("not confirmed");
+	expect(app.calls.some(a => a[0] === "whoami")).toBe(true);
+	await app.init(["Confirm the actor"]);
+	expect((await statusRows(app)).actor).toBe("v2-builder");
+});
+
+test("omp /kata status shows the actor confirmed, with no note, when the daemon's token actor is the local actor", async () => {
+	const app = omp({ whoami: { kata_api_version: 1, actor: "v2-builder", source: "daemon", client_actor: "v2-builder", client_source: "USER" } });
+	await app.event("session_start");
+	expect((await statusRows(app)).actor).toBe("v2-builder");
+});
+
+test("omp /kata status says why no session address was derived when Kata names the actor from somewhere but its daemon", async () => {
+	delete process.env.KATA_OMP_SESSION_INBOX;
+	const app = omp({ whoami: { kata_api_version: 1, actor: "v2-builder", source: "env" } });
+	await app.event("session_start");
+	await eventually(async () => (await statusRows(app)).inbox?.includes("no session address: Kata names the actor from env") ?? false, true);
+});
+
+test("omp /kata status drops a derived address once the session-inbox setting is turned off and the session branches", async () => {
+	delete process.env.KATA_OMP_SESSION_INBOX;
+	const daemon = { kata_api_version: 1, actor: "v2-builder", source: "daemon" };
+	const app = omp({ whoami: daemon });
+	await app.event("session_start");
+	await eventually(async () => (await statusRows(app)).inbox?.startsWith("v2-builder/omp-") ?? false, true);
+	setPluginSettings(() => ({ sessionInbox: false }));
+	await app.event("session_branch");
+	expect((await statusRows(app)).inbox).toMatch(/^none/);
+});
+
+test("omp /kata status makes no whoami call while the daemon is down", async () => {
+	const app = omp();
+	app.outage.down = true;
+	await app.event("session_start");
+	await app.command("status");
+	expect(app.calls.some(a => a[0] === "whoami")).toBe(false);
+});
+
+const showsSince = (app: { calls: any[][] }, from: number) => app.calls.slice(from).filter(c => c[0] === "show").map(c => c[1]);
+
+test("omp /kata refresh in a bound session reads the plan parent from Kata and says it refreshed", async () => {
+	const app = omp();
+	await app.event("session_start");
+	const parent = await app.init(["Refresh me"]);
+	const mark = app.calls.length;
+	await app.command("refresh");
+	expect(app.notices.at(-1)).toEqual(["Kata plan refreshed.", "info"]);
+	expect(showsSince(app, mark)).toEqual([parent]);
+});
+
+test("omp /kata refresh typed before the session has started says the plan could not be refreshed, as a warning, and reads nothing", async () => {
+	const app = omp();
+	await app.command("refresh");
+	expect(app.notices).toEqual([["Kata plan could not be refreshed.", "warning"]]);
+	expect(app.calls.map((c: any) => c[0])).toEqual([]);
+});
+
+test("omp /kata refresh in a started session with no plan yet says it refreshed", async () => {
+	const app = omp();
+	await app.event("session_start");
+	const mark = app.calls.length;
+	await app.command("refresh");
+	expect(app.notices.at(-1)).toEqual(["Kata plan refreshed.", "info"]);
+	expect(showsSince(app, mark)).toEqual([]);
+});

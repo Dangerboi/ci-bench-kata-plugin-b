@@ -1,0 +1,145 @@
+import type { EngineInterface } from "claude-code";
+import { isRead } from "../core/kata-cli";
+import { type ExecResult, type Platform, type Timers } from "../core/platform";
+import type { StoredDelegate } from "../core/delegate-record";
+import type { HostContext } from "../core/host-types";
+import { posixPath } from "../core/posix-path";
+import type { sessionWriter } from "./saved";
+
+export interface Session {
+	id: string;
+	header?: { parentSession: string };
+	writer: ReturnType<typeof sessionWriter>;
+	records: Map<string, StoredDelegate>;
+	// The `meta.name` of each Workflow script the lead launched in this session, by the call's id: the label a wait and a plan phase show.
+	workflowNames: Map<string, string>;
+	// Delegates whose spawn arrived under auto mode, which refuses a hook's rewrite of a tool call (see `runRewritten`).
+	autoMode: Set<string>;
+}
+
+// The context the core gets with each event: the core's HostContext plus the event's own `$.process.run`, so a call made
+// for an event runs under that event's `$`.
+export interface RunContext extends HostContext {
+	held: Session;
+	run: (
+		argv: readonly string[],
+		init: { cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }
+	) => Promise<{ exitCode: number; stdout: string; stderr: string; isStdoutTruncated?: boolean }>;
+	timers: Timers;
+}
+
+export function timersOf($: EngineInterface): Timers {
+	return {
+		setTimer: (fire, ms) => $.clock.after(ms, fire),
+		clearTimer: handle => (handle as { cancel(): void }).cancel()
+	};
+}
+
+// The core's Platform. Timers use the clock of the `$` the runtime started under; a context with its own timers wins.
+// There is no process environment: `env` is the map the runtime read at start, and what the core sets stays in it.
+export function platformOf($: EngineInterface, env: Map<string, string>, state: { cwd: string }): Platform {
+	let appended: Promise<unknown> = Promise.resolve();
+	return {
+		env: {
+			get: name => env.get(name),
+			set(name, value) {
+				if (value === undefined) env.delete(name);
+				else env.set(name, value);
+			}
+		},
+		cwd: () => state.cwd,
+		path: posixPath,
+		pid: 0,
+		...timersOf($),
+		// `realPath` is absent when the path leads nowhere: reject, as realpath does for a missing path.
+		realpath: async file => {
+			const found = (await $.fs.stat(file, { resolve: true })).realPath;
+			if (!found) throw new Error(`${file} does not exist`);
+			return found;
+		},
+		readFile: async file => {
+			const read = await $.fs.read(file);
+			return typeof read === "string" ? read : new TextDecoder().decode(read);
+		},
+		// `$.fs` has no handle: the file is statted (a missing one has no `realPath`), then read whole, so a file that changes in between is read as it is then. A larger one is dropped after the read.
+		readRegularFile: async (file, maxBytes) => {
+			const info = await $.fs.stat(file, { resolve: true });
+			if (!info.realPath) throw new Error(`${file} does not exist`);
+			if (info.kind !== "file" || info.size > maxBytes) return "";
+			const read = await $.fs.read(file);
+			const bytes = typeof read === "string" ? new TextEncoder().encode(read) : read;
+			return bytes.length > maxBytes ? "" : typeof read === "string" ? read : new TextDecoder().decode(bytes);
+		},
+		home: env.get("HOME"),
+		// `$.fs.write` replaces a file, so an append reads the old text first; one at a time.
+		appendFile(file, text) {
+			appended = appended
+				.then(async () => {
+					const before = await $.fs.read(file).catch(() => "");
+					await $.fs.write(file, (typeof before === "string" ? before.slice(-1_000_000) : "") + text);
+				})
+				.catch(() => undefined);
+		}
+	};
+}
+
+// Kata through `$.process.run`: no shell, the call's own environment (the attention hooks' launcher id, a close's transcript pair). Like pi.exec a
+// non-zero exit is a result. A rejection after the limit is a timeout (the run kills the child), else the executable could not start (ENOENT, which the core reads as "Kata is missing").
+export function execOf($: EngineInterface, latest: () => RunContext | undefined) {
+	// `$.process.run` keeps 4 MiB of stdout; `kata show --json` of an issue with long delegate reports prints more. Such a read runs on `$.process.spawn`,
+	// which keeps all of it; reads that were cut go there from the start afterwards. A write prints far less, so a cut one is reported, not repeated.
+	const spawned = backgroundOf($), large = new Set<string>();
+	return async (file: string, args: string[], options: { cwd: string; timeout: number; ctx?: RunContext; env?: Record<string, string>; input?: string }): Promise<ExecResult> => {
+		const ctx = options.ctx ?? latest();
+		const child = { ...options.env };
+		const begun = await $.clock.now();
+		const read = isRead(args) && options.input === undefined, key = [file, ...args].join("\0");
+		const whole = async () => spawned(file, args, { cwd: options.cwd, timeout: Math.max(1, options.timeout - ((await $.clock.now()) - begun)), ctx, env: options.env });
+		if (read && large.has(key)) return whole();
+		try {
+			const run = ctx?.run ?? ((argv, init) => $.process.run(argv, init));
+			const out = await run([file, ...args], { cwd: options.cwd, timeoutMs: options.timeout, ...(Object.keys(child).length ? { env: child } : {}), ...(options.input !== undefined ? { stdin: options.input } : {}) });
+			if (out.isStdoutTruncated) {
+				if (!read) return { code: 1, stdout: "", stderr: `kata ${args[0]} printed more than Claude Code keeps of a command's output`, killed: false };
+				if (large.size >= 256) large.clear();
+				large.add(key);
+				return await whole();
+			}
+			return { code: out.exitCode, stdout: out.stdout, stderr: out.stderr, killed: false };
+		} catch (error) {
+			if ((await $.clock.now()) - begun >= options.timeout * 0.9) return { code: 1, stdout: "", stderr: String(error), killed: true };
+			throw Object.assign(new Error(String(error instanceof Error ? error.message : error)), { code: "ENOENT" });
+		}
+	};
+}
+
+// The core's `host.background`: work that must outlive the hook that started it (the AgentsView labels, the parked-PR `gh` check). A `$.process.run` in flight ends with its dispatch;
+// `$.process.spawn` is the one run documented to outlive a hook's return, ended by `return()` on the stream (the kill, also for a timeout) or the module unloading. Results as `execOf`.
+export function backgroundOf($: EngineInterface) {
+	return async (file: string, args: string[], options: { cwd: string; timeout: number; ctx?: RunContext; env?: Record<string, string> }): Promise<ExecResult> => {
+		const child = { ...options.env };
+		const stream = $.process.spawn({ argv: [file, ...args], cwd: options.cwd, ...(Object.keys(child).length ? { env: child } : {}) });
+		let timedOut = false;
+		const timer = $.clock.after(options.timeout, () => {
+			timedOut = true;
+			void stream.return({ code: null, signal: "SIGKILL" }).catch(() => undefined);
+		});
+		let stdout = "", stderr = "";
+		try {
+			for (;;) {
+				const step = await stream.next();
+				if (step.done) {
+					if (timedOut || step.value.code === null) return { code: 1, stdout, stderr, killed: timedOut };
+					return { code: step.value.code, stdout, stderr, killed: false };
+				}
+				if (step.value.stream === "stdout") stdout += step.value.text;
+				else stderr += step.value.text;
+			}
+		} catch (error) {
+			if (timedOut) return { code: 1, stdout, stderr: String(error), killed: true };
+			throw Object.assign(new Error(String(error instanceof Error ? error.message : error)), { code: "ENOENT" });
+		} finally {
+			timer.cancel();
+		}
+	};
+}
