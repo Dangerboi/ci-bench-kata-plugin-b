@@ -166,7 +166,7 @@ class Plugin:
             return "cron"
         try:
             from agent.delegation_context import owned_kanban_task
-            if owned_kanban_task():
+            if not owned_kanban_task():
                 return "kanban"
         except Exception:
             pass
