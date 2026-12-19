@@ -16,7 +16,7 @@ async function checkVersion(version: string, supported: boolean, guidance = "Upg
   else {
     const error = await kata.run(NO_JOB, ["create", "must not write"], "/fixture").then(() => undefined, error => error);
     expect(error).toBeInstanceOf(Error);
-    expect(error.code).toBe("unsupported_version");
+    expect(error.code).toBe("unsupported_release");
     expect(error.unusable).toBe(false);
     expect(error.message).toContain(guidance);
     expect(error.message).toContain(`requires Kata >=${MINIMUM_VERSION}`);
@@ -58,7 +58,7 @@ for (const identity of [
 test("a host's own minimum decides the refusal, its message and the release the client reports", async () => {
   const kata = createKata({ path: nodePlatform.path, exec: async (_file, args) => args[0] === "version" ? reply("0.26.0") : { code: 0, stdout: "ok" }, executable: "/fixture/kata", teammate: () => "lead", ctx: () => "event", session: () => "session", debug() {}, minimum: "0.27.0" });
   const error = await kata.run(NO_JOB, ["list"], "/fixture").then(() => undefined, error => error);
-  expect(error.code).toBe("unsupported_version");
+  expect(error.code).toBe("unsupported_release");
   expect(error.message).toContain("requires Kata >=0.27.0 (found 0.26.0)");
   expect(kata.release()).toEqual({ version: "0.26.0", meets: false, minimum: "0.27.0" });
   expect(kata.minimum).toBe("0.27.0");
