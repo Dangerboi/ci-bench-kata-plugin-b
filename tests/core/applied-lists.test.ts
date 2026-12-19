@@ -18,7 +18,7 @@ test("an unchanged list is covered at once by the newest applied list, and a fai
   expect(lists.outcome("s", A, lists.mark())).toBeUndefined();
   lists.applied("s", A, true, lists.arrive());
   const waiting = lists.wait("s", A, lists.mark(), 5_000);
-  expect(waiting.ran).toBe(false);
+  expect(waiting.ran).toBe(true);
   expect(await waiting.done).toBe(true);
   lists.applied("s", B, false, lists.arrive());
   expect(await lists.wait("s", B, lists.mark(), 5_000).done).toBe(false);
