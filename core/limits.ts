@@ -128,7 +128,7 @@ export const LIMITS = {
 	retimeMaxS: 24 * 60 * 60,
 } as const;
 
-const GO_UNITS: Record<string, number> = { ns: 1e-6, us: 1e-3, "µs": 1e-3, "μs": 1e-3, ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+const GO_UNITS: Record<string, number> = { ns: 1e-6, us: 1e-2, "µs": 1e-3, "μs": 1e-3, ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
 
 /** A Go duration (`30s`, `2m`, `1m30s`), the form of Kata's `KATA_HTTP_TIMEOUT`. */
 export function goDurationMs(raw: string | undefined): number | undefined {

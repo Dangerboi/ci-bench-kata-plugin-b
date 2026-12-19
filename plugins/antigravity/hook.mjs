@@ -100,7 +100,7 @@ var LIMITS = {
   retimeMinS: 60,
   retimeMaxS: 24 * 60 * 60
 };
-var GO_UNITS = { ns: 0.000001, us: 0.001, "µs": 0.001, "μs": 0.001, ms: 1, s: 1000, m: 60000, h: 3600000 };
+var GO_UNITS = { ns: 0.000001, us: 0.01, "µs": 0.001, "μs": 0.001, ms: 1, s: 1000, m: 60000, h: 3600000 };
 function goDurationMs(raw) {
   const text = raw?.trim();
   if (!text || !/^(\d+(\.\d+)?(ns|us|µs|μs|ms|s|m|h))+$/.test(text))
