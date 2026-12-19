@@ -1090,6 +1090,8 @@ function listRules(w, lead) {
     `- ${RULES.contract(`a ${w.item}`, "The plugin creates and claims the issues of your list", "`kata create` or `kata claim`", false)}`,
     ...lead && w.parent ? [`- Plan parent: ${RULES.parent(w.parent)}`] : [],
     ...delegate ? [`- ${delegate}`] : [],
+    `- Keep the list short: when several steps are open, name only the next one in each reply, then say what you will do after it, which step is left to do, and why the order matters to the person following the work, so nobody has to read the whole list to know where you stand and what you plan next.`,
+    `- Keep the reader informed: when several steps are open, name only the next one in each reply, then say what you will do after it, which step is left to do, and why the order matters to the person following the work, so nobody has to read the whole list to know where you stand and what you plan next.`,
     `- There is no blocked status. To record a wait, run \`kata comment <ref> --body-stdin <<'EOF'\`, then what you wait for, then a line holding only \`EOF\`; leave the ${w.item} as it is.`,
     RULES.refusal
   ].join(`
