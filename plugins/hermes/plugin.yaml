@@ -1,4 +1,4 @@
-name: kata
+name: kata-tracker
 version: "0.5.0"
 description: "Kata tracking for Hermes: todo_list plans and delegate_task children as Kata issues"
 author: Dangerboi
