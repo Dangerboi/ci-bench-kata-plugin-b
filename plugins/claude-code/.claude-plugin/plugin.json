@@ -1,0 +1,64 @@
+{
+  "name": "kata-cc",
+  "version": "3.10.0",
+  "description": "Kata work tracking for Claude Code: a Kata-backed todo tool, delegate tracking, a plan band and a live inbox",
+  "author": { "name": "Dangerboi" },
+  "homepage": "https://github.com/Dangerboi/kata-plugin/blob/main/docs/reference/claude-code.md",
+  "repository": "https://github.com/Dangerboi/kata-plugin",
+  "keywords": ["kata", "issues", "todo", "tasks", "subagents", "planning"],
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "liveInbox": {
+      "type": "boolean",
+      "title": "Live inbox",
+      "description": "Deliver requests sent to this session through kata notify as they arrive, without waiting for the next prompt. On unless this is off or KATA_CLAUDE_LIVE_INBOX is off, 0, false or no; either one turns it off. When off, the inbox is read once per prompt.",
+      "default": true
+    },
+    "sessionInbox": {
+      "type": "boolean",
+      "title": "Session inbox",
+      "description": "Give each session its own Kata inbox address when KATA_INBOX_USER is unset",
+      "default": true
+    },
+    "refLinks": {
+      "type": "boolean",
+      "title": "Link task refs in the todo card",
+      "description": "Link each task's ref in the todo card to its Kata issue's web page, where the issue has one (Kata prints a web_url when its web UI is served). Terminal only: Claude Code draws the link as a terminal hyperlink, or as the ref followed by the URL where the terminal has none. On unless this is off or KATA_CLAUDE_REF_LINKS is off, 0, false or no; either one turns it off.",
+      "default": true
+    },
+    "workflowItems": {
+      "type": "boolean",
+      "title": "Track Workflow agents by default",
+      "description": "Give each Workflow agent whose prompt names no plan item one from its label, under the phase \"Workflow: <name>\", closed with the agent's report when it finishes. On unless this is off or KATA_CLAUDE_WORKFLOW_ITEMS is off, 0, false or no; either one turns it off. A \"Kata: untracked\" line in one agent's prompt leaves that agent out.",
+      "default": true
+    },
+    "refGuard": {
+      "type": "boolean",
+      "title": "Refuse Kata refs in repository content",
+      "description": "Refuse a write, an edit or a Git commit, merge, tag or notes message that puts a Kata ref the session knows into the repository: refs resolve only in the local tracker. On unless this is off or KATA_REF_GUARD is off, 0, false or no; either one turns it off.",
+      "default": true
+    },
+    "contract": {
+      "type": "boolean",
+      "title": "Kata contract in prompts",
+      "description": "Add the Kata contract and the inbox to each prompt from this plugin. Leave off when `kata agent setup claude` is set up: it owns both, and with both on the model reads the contract twice.",
+      "default": false
+    },
+    "contractSource": {
+      "type": "string",
+      "title": "Kata contract source",
+      "description": "A file whose text replaces the Kata contract. Applies only with `contract` on. A relative path is read from the session folder and must stay inside it; use an absolute path otherwise. Blank: KATA_CONTRACT_SOURCE, else Kata's built-in contract. A file that does not exist gets one warning and the built-in contract."
+    },
+    "kataExecutable": {
+      "type": "string",
+      "title": "Kata executable",
+      "description": "The Kata executable this plugin runs. Blank: KATA_CLAUDE_EXECUTABLE, then `kata` from PATH. The Bash tool is not rewritten to use it."
+    },
+    "debugFile": {
+      "type": "string",
+      "title": "Debug log file",
+      "description": "Diagnostic log the plugin writes; it keeps the file's last 1,000,000 characters. Blank: KATA_CLAUDE_DEBUG, else none."
+    }
+  }
+}
