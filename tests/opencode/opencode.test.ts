@@ -13,7 +13,7 @@ import { USAGE } from "../../core/session-status";
 import { parseRefusal } from "../../scripts/smoke-checks";
 
 const {
-	kata, show, qref, startHost, startLead, newSession, restart, parentOf, ticketRef, childrenOf, closeEvents, resumes,
+	kata, show, qref, cwd, startHost, startLead, newSession, restart, parentOf, ticketRef, childrenOf, closeEvents, resumes,
 	kataCalls, landedCalls, forgetCalls, throttleCloses, holdCalls, releaseCalls, kataDown,
 } = openCodeKata("opencode");
 
@@ -733,6 +733,135 @@ for (const [hook, shown] of [[true, "kata hook (user)"], [false, "none — run k
 	});
 }
 
+// Kata's OpenCode adapter as it registers itself when OpenCode loads it, whatever its file: what it supplies for the folder (user scope, or project scope for `workspace`), until `done` unregisters it.
+function loadedAdapter(enabled: { contract: boolean; attention: boolean } | "broken", workspace?: string) {
+	const key = Symbol.for("kata.opencode.native.plugins.v1"), global = globalThis as Record<symbol, unknown>;
+	const before = global[key];
+	const options = workspace ? { scope: "project", workspace } : { scope: "user", workspace: "" };
+	global[key] = enabled === "broken" ? { adapters: {} } : { adapters: new Map([[`${options.scope}:${options.workspace}:`, { options, key: `${options.scope}:${options.workspace}:`, route: "", enabled }]]) };
+	return { done: () => { if (before === undefined) delete global[key]; else global[key] = before; } };
+}
+const attentionCalls = (id: string, mode = "start") => kataCalls().filter(line => line.startsWith(`agent-hook attention-native opencode ${mode}`) && line.includes(`--session ${id}`));
+const hasContract = (system: string[]) => system.some(part => part.startsWith("<kata_contract>"));
+const hasInbox = (system: string[]) => system.some(part => part.startsWith("<kata_inbox>"));
+// The server's environment for one test: KATA_REF (which Kata's launcher ends) and the rest, put back after.
+async function withEnv(values: Record<string, string>, body: () => Promise<void>) {
+	const saved = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]));
+	Object.assign(process.env, values);
+	try { await body(); } finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+}
+const newRef = async (title: string) => qref((await kata(["create", "--project", PROJECT, "--json", "--", title])).issue);
+
+test("with the contract option on and no Kata adapter loaded, the lead gets the contract and its inbox, a delegate neither, and KATA_REF's attention starts once per session and never ends", async () => {
+	await withHome(false, async () => {
+		const ref = await newRef("Plugin-attended OpenCode lead");
+		await withEnv({ KATA_REF: ref, KATA_INBOX_USER: "opencode-builder/lead" }, async () => {
+			await kata(["notify", ref, "--to", "opencode-builder/lead", "--message", "Lead inbox request", "--json"]);
+			const { host, id } = await startLead({ contract: true });
+			host.addMessage(id, { type: "user", text: "go" });
+			const lead = (await host.context(id)).system;
+			expect(hasContract(lead)).toBe(true);
+			expect(lead.find(part => part.startsWith("<kata_inbox>"))).toContain("Lead inbox request");
+			expect(hasContract((await host.context(id)).system)).toBe(true);
+			const child = host.createSession({ parentID: id });
+			const childSystem = (await host.context(child.id)).system;
+			expect(hasContract(childSystem)).toBe(false);
+			expect(hasInbox(childSystem)).toBe(false);
+			// A second lead in the same server starts its own, once.
+			const other = newSession(host);
+			host.addMessage(other.id, { type: "user", text: "go" });
+			await host.context(other.id);
+			await host.context(other.id);
+			await host.idle();
+			expect(attentionCalls(id)).toHaveLength(1);
+			expect(attentionCalls(id)[0]).toContain(`--host-pid ${process.pid} --ref ${ref}`);
+			expect(attentionCalls(other.id)).toHaveLength(1);
+			expect(attentionCalls(child.id)).toEqual([]);
+			const [text] = await host.command("kata", id);
+			expect(text).toMatch(/\nattention +plugin; the Kata launcher ends it\n/);
+			expect(text).toMatch(/\ncontract +\d+ bytes/);
+			// A server exit or plugin reload ends nothing; the restarted plugin starts it again at the next prompt.
+			const restarted = await restart(host);
+			expect(kataCalls().some(line => line.startsWith("agent-hook attention-native opencode end"))).toBe(false);
+			await restarted.context(id);
+			await restarted.idle();
+			expect(attentionCalls(id)).toHaveLength(2);
+		});
+	});
+});
+
+test("with KATA_OPENCODE_CONTRACT=on, a start Kata could not take is tried again at the person's next message, not at every request, on KATA_REF and not the ref option", async () => {
+	await withHome(false, async () => {
+		const ref = await newRef("Retried OpenCode attention");
+		await withEnv({ KATA_REF: ref, KATA_OPENCODE_CONTRACT: "on" }, async () => {
+			const { host, id } = await startLead({ ref: await newRef("The ref option's own plan parent") });
+			host.addMessage(id, { type: "user", text: "go" });
+			kataDown();
+			await host.context(id);
+			await host.idle();
+			const whileDown = attentionCalls(id).length;
+			kataDown(false);
+			// A request within the turn (the model's own step) tries nothing, though Kata is back.
+			host.addAssistantText(id, "working");
+			await host.context(id);
+			await host.idle();
+			expect(attentionCalls(id)).toHaveLength(whileDown);
+			host.addMessage(id, { type: "user", text: "again" });
+			expect(hasContract((await host.context(id)).system)).toBe(true);
+			await host.idle();
+			const starts = attentionCalls(id);
+			expect(starts).toHaveLength(whileDown + 1);
+			expect(starts.every(line => line.includes(`--ref ${ref}`))).toBe(true);
+		});
+	});
+});
+
+test("with the contract option on, what a loaded Kata adapter supplies stays the adapter's, its attention-only registration leaves the contract to the plugin, and a project adapter counts only in its workspace", async () => {
+	await withHome(false, async () => {
+		await withEnv({ KATA_REF: await newRef("Adapter-attended OpenCode lead") }, async () => {
+			for (const [enabled, workspace, contract, attention] of [
+				[{ contract: true, attention: true }, undefined, false, false],
+				[{ contract: false, attention: true }, undefined, true, false],
+				[{ contract: true, attention: true }, path.dirname(cwd), false, false],
+				[{ contract: true, attention: true }, path.join(cwd, "elsewhere"), true, true],
+			] as const) {
+				const adapter = loadedAdapter(enabled, workspace);
+				try {
+					const { host, id } = await startLead({ contract: true });
+					host.addMessage(id, { type: "user", text: "go" });
+					expect(hasContract((await host.context(id)).system), JSON.stringify([enabled, workspace])).toBe(contract);
+					await host.idle();
+					expect(attentionCalls(id).length > 0, JSON.stringify([enabled, workspace])).toBe(attention);
+				} finally { adapter.done(); }
+			}
+		});
+	});
+});
+
+test("with the contract option on, /kata status names an adapter registry it cannot read instead of Kata's offline status", async () => {
+	await withHome(false, async () => {
+		const adapter = loadedAdapter("broken");
+		try {
+			const { host, id } = await startLead({ contract: true });
+			const [text] = await host.command("kata", id);
+			expect(text).toContain("contract   unknown — Kata's OpenCode adapter registry is unreadable");
+			expect(text).not.toContain("turn on the plugin's contract option");
+		} finally { adapter.done(); }
+	});
+});
+
+test("a Kata adapter loaded from a file the offline status cannot see shows in /kata status as loaded, with the option off", async () => {
+	await withHome(false, async () => {
+		const adapter = loadedAdapter({ contract: true, attention: true });
+		try {
+			const { host, id } = await startLead();
+			const [text] = await host.command("kata", id);
+			expect(text).toContain("contract   kata adapter (loaded)");
+			expect(text).not.toContain("Next: Run kata agent-hook install opencode.");
+		} finally { adapter.done(); }
+	});
+});
+
 for (const [version, below] of [["2.1.0", true], ["2.2.7", false], ["2.4.5", false], [null, false]] as const) {
 	test(`/kata status marks an OpenCode below 2.2.7 and logs it once at setup (host ${version ?? "unreported"})`, async () => {
 		const debugFile = path.join(mkdtempSync(path.join(tmpdir(), "oc-version-")), "debug.log");
@@ -757,16 +886,16 @@ test("/kata status reports a Kata below 0.27.0 against OpenCode's own minimum, a
 	expect(text).toContain("Next: Upgrade Kata and retry.");
 });
 
-test.skipIf(!attentionOnly)("/kata in OpenCode names the install that adds the contract where Kata's hook writes attention only", async () => {
+test.skipIf(!attentionOnly)("/kata in OpenCode names the contract option and the install that adds the contract where Kata's hook writes attention only", async () => {
 	const saved = process.env.KATA_INBOX_USER;
 	process.env.KATA_INBOX_USER = "oc-builder/attention-only";
 	try {
 		await withHome("attention", async () => {
 			const { host, id } = await startLead();
 			const [status] = await host.command("kata", id);
-			expect(status).toContain("contract   attention only (user) — run kata agent-hook install opencode");
+			expect(status).toContain("contract   attention only (user) — turn on the plugin's contract option, or run kata agent-hook install opencode");
 			const [inbox] = await host.command("kata", id, "inbox");
-			expect(inbox).toContain("Kata is not supplying it here (run kata agent-hook install opencode)");
+			expect(inbox).toContain("Kata is not supplying it here (turn on the plugin's contract option, or run kata agent-hook install opencode)");
 		});
 	} finally {
 		if (saved === undefined) delete process.env.KATA_INBOX_USER; else process.env.KATA_INBOX_USER = saved;

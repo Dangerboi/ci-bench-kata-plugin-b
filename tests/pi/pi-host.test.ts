@@ -689,6 +689,86 @@ test("real native adapter starts and ends attention once each on the lead's issu
   expect(attentionCalls(app)).toEqual([["start", `pitest#${ref}`], ["end", `pitest#${ref}`]]);
 });
 
+// The plugin's own attention calls: the core adds `--json` to every Kata call, which Kata's native adapter does not.
+const pluginAttention = (app: any) => app.calls.filter((a: string[]) => a[1] === "attention-native" && a.includes("--json")).map((a: string[]) => [a[3], a[a.indexOf("--ref") + 1]]);
+const withAttentionSwitch = async (run: () => Promise<void>) => {
+  process.env.KATA_PI_ATTENTION = "on";
+  try { await run(); } finally { delete process.env.KATA_PI_ATTENTION; }
+};
+
+test("with KATA_PI_ATTENTION on and no Kata adapter attending, pi starts KATA_REF's attention at session start and ends it at quit", () => withAttentionSwitch(async () => {
+  const ref = await issue("Plugin-owned pi attention");
+  await kata(["claim", ref, "--json"]);
+  process.env.KATA_REF = `pitest#${ref}`;
+  const app = await host(); await app.event("session_start", { reason: "startup" });
+  expect((await show(ref)).issue.metadata["work.attention"]).toBe("ok");
+  await app.commands.get("kata").handler("status", app.ctx);
+  expect(String(app.notices.at(-1)?.[0])).toMatch(/^attention +plugin$/m);
+  await app.event("session_shutdown", { reason: "quit" });
+  expect(pluginAttention(app)).toEqual([["start", `pitest#${ref}`], ["end", `pitest#${ref}`]]);
+  expect((await show(ref)).issue.metadata["work.attention"]).toBe("needs-human");
+}));
+
+test("with KATA_PI_ATTENTION on, Kata's loaded adapter keeps KATA_REF's attention, whatever file it came from, and the plugin writes none for it", () => withAttentionSwitch(async () => {
+  const ref = await issue("Adapter-owned pi attention");
+  await kata(["claim", ref, "--json"]);
+  process.env.KATA_REF = `pitest#${ref}`;
+  globalRegistry[nativeKey] = { adapters: new Map(), active: new Map() };
+  const nativeCwd = realpathSync(cwd);
+  const app = await host({ nativeOrder: "native-first", cwd: nativeCwd }); await app.event("session_start", { reason: "startup" });
+  await app.commands.get("kata").handler("status", app.ctx);
+  expect(String(app.notices.at(-1)?.[0])).toMatch(/^attention +kata adapter \(KATA_REF\); plugin \(other refs\)$/m);
+  await app.event("session_shutdown", { reason: "quit" });
+  expect(attentionCalls(app)).toEqual([["start", `pitest#${ref}`], ["end", `pitest#${ref}`]]);
+  expect(pluginAttention(app)).toEqual([]);
+}));
+
+test("with KATA_PI_ATTENTION on and Kata's adapter loaded, the plugin attends a parent named with /todo ref, which the adapter never does", () => withAttentionSwitch(async () => {
+  const ticket = await issue("Pi ticket named by /todo ref");
+  await kata(["claim", ticket, "--json"]);
+  delete process.env.KATA_REF;
+  globalRegistry[nativeKey] = { adapters: new Map(), active: new Map() };
+  const app = await host({ nativeOrder: "native-first", cwd: realpathSync(cwd) }); await app.event("session_start", { reason: "startup" });
+  await app.command(`ref pitest#${ticket}`);
+  await app.event("session_shutdown", { reason: "quit" });
+  expect(pluginAttention(app).filter(([, ref]: string[]) => ref.endsWith(ticket))).toEqual([["start", `pitest#${ticket}`], ["end", `pitest#${ticket}`]]);
+}));
+
+test("with KATA_PI_ATTENTION on and Kata's adapter loaded, the plugin attends a ticket the session claims", () => withAttentionSwitch(async () => {
+  const ticket = await issue("Pi ticket the session claims");
+  delete process.env.KATA_REF;
+  globalRegistry[nativeKey] = { adapters: new Map(), active: new Map() };
+  const app = await host({ nativeOrder: "native-first", cwd: realpathSync(cwd) }); await app.event("session_start", { reason: "startup" });
+  await kata(["claim", ticket, "--json"]);
+  await app.event("tool_result", { toolName: "bash", input: { command: `kata claim pitest#${ticket}` }, isError: false, details: { exitCode: 0 } });
+  await app.event("session_shutdown", { reason: "quit" });
+  expect(pluginAttention(app).filter(([, ref]: string[]) => ref.endsWith(ticket)).map(([mode]: string[]) => mode)).toEqual(["start", "end"]);
+}));
+
+test("with KATA_PI_ATTENTION on, a child session writes no attention", () => withAttentionSwitch(async () => {
+  const ref = await issue("Pi lead whose child stays off attention");
+  await kata(["claim", ref, "--json"]);
+  process.env.KATA_REF = `pitest#${ref}`;
+  const lead = await host(); await lead.event("session_start", { reason: "startup" });
+  asChild();
+  const child = await host(); await child.event("session_start", { reason: "startup" });
+  await child.event("session_shutdown", { reason: "quit" });
+  expect(pluginAttention(child)).toEqual([]);
+  delete process.env.KATA_PI_PARENT;
+  await lead.event("session_shutdown", { reason: "quit" });
+}));
+
+test("with KATA_PI_ATTENTION on, a registry the plugin cannot read is told and leaves attention to nobody", () => withAttentionSwitch(async () => {
+  const ref = await issue("Unclear pi attention");
+  await kata(["claim", ref, "--json"]);
+  process.env.KATA_REF = `pitest#${ref}`;
+  globalRegistry[nativeKey] = { adapters: "broken" };
+  const app = await host(); await app.event("session_start", { reason: "startup" });
+  await app.event("session_shutdown", { reason: "quit" });
+  expect(app.notices.map((n: any[]) => String(n[0])).join("\n")).toContain("it is unclear whether Kata's pi hook supplies session attention");
+  expect(attentionCalls(app)).toEqual([]);
+}));
+
 test("pi learns lone issue output", async () => {
   const app = await host(); await app.event("session_start", { reason: "startup" });
   const call = (command: string) => app.event("tool_call", { toolName: "bash", input: { command } });
