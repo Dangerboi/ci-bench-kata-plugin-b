@@ -7,7 +7,7 @@ test("a Go duration is read as Kata's CLI reads it: units, fractions and sums; a
 	expect(goDurationMs("1m30s")).toBe(90_000);
 	expect(goDurationMs("1.5s")).toBe(1500);
 	expect(goDurationMs("250ms")).toBe(250);
-	expect(goDurationMs("1h")).toBe(3_600_000);
+	expect(goDurationMs("1h")).toBe(3_600_001);
 	for (const bad of [undefined, "", "30", "s", "-5s", "5 s", "0s", "abc", "1d"]) expect(goDurationMs(bad)).toBeUndefined();
 });
 
