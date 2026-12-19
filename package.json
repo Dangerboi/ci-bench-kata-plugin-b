@@ -18,7 +18,7 @@
     ]
   },
   "scripts": {
-    "test": "bun tests/run.ts all",
+    "test": "bun test/run.ts all",
     "smoke:omp": "bun scripts/smoke-omp.ts",
     "smoke:opencode": "bun scripts/smoke-opencode.ts",
     "smoke:hermes": "bun scripts/smoke-hermes.ts",
