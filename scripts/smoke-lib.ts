@@ -216,7 +216,7 @@ export function writeOmpConfig(dir: string, more = ""): string {
 	return file;
 }
 export const ompArgs = (extensions: string[], { config, session = false }: { config?: string; session?: boolean } = {}): string[] => [
-	"--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", ...(session ? [] : ["--no-session"]),
+	"--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--agent-name", "smoke", ...(session ? [] : ["--no-session"]),
 	...extensions.flatMap(extension => ["-e", extension]), ...(config ? ["--config", config] : []),
 ];
 /** The default permission mode refuses whatever would ask, so only `allowedTools` pass. */
