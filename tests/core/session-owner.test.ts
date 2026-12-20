@@ -1,3 +1,4 @@
+import { testKataMeets } from "../support/kata-version";
 import { expect, test } from "bun:test";
 import type { TodoResult } from "../../core/core-api";
 import { sessionParentKeys } from "../../core/model";
@@ -9,7 +10,7 @@ import { delegatesFixture } from "./delegates-fixture";
 
 // Who holds a plan task when several lead sessions of one actor share a plan parent: a started task is its session's, another session's call on it is refused, and only a takeover moves it.
 // A graceful end, a switch and a fork's end release or hand on the tasks; a crash releases nothing.
-const { lead, show, kata, run, cwd, fault, childRef, closesOf, resume, PROJECT } = delegatesFixture();
+const { lead, show, kata, run, cwd, env, fault, childRef, closesOf, resume, PROJECT, ticketRef } = delegatesFixture();
 const SESSION = "todo.session";
 const PARENT_SESSION = sessionParentKeys("omp").session;
 
@@ -347,4 +348,89 @@ test("a takeover whose parent step fails leaves the tasks with their holder, and
   await ok(next, "start", { task: "Left by the crash", takeover: true });
   expect((await meta(ref))[SESSION]).toBe(next.id);
   expect((await meta(parent))[PARENT_SESSION]).toBe(next.id);
+});
+
+// A ticket item whose ticket another name then owns, as when it was assigned on Kata's page.
+async function pageAssigned(a: Lead, title: string, teammate?: string) {
+  const ref = await ticketRef(title);
+  await ok(a, "append", { items: [`${ref}: ${title} step`] });
+  await kata(["claim", ref, "--as", "someone-else", "--json"]);
+  if (teammate) await kata(["meta", "set", ref, "teammate", teammate, "--json"]);
+  return { ref, task: `${title} step` };
+}
+const needsClaim = testKataMeets("0.27.0");
+
+test("a ticket item whose ticket another name owns tells a lead with a teammate to claim it and set its teammate in one command; following it lets the item start", async () => {
+  const a = lead();
+  await a.plan(["Own step"]);
+  const { ref, task } = await pageAssigned(a, "Assigned on its page");
+  const refused = await call(a, "start", { task });
+  expect(refused.failed).toBeTruthy();
+  if (!needsClaim) return expect(refused.text).not.toContain("kata claim");
+  expect(refused.text).toContain(`It is owned by someone-else. If it was assigned to you on its Kata page (a local Kata only), run \`kata claim ${ref} && kata meta set ${ref} teammate lead-mate\` first.`);
+  // --force stands in for the handover Kata's page makes.
+  await kata(["claim", ref, "--force", "--json"]);
+  await kata(["meta", "set", ref, "teammate", "lead-mate", "--json"]);
+  await ok(a, "start", { task });
+});
+
+test("the one hinted command, read through the shell hook as one result, leaves no ownership refusal, drops the claim's expiry and lets the item start", async () => {
+  const a = lead();
+  await a.plan(["Own step"]);
+  const { ref, task } = await pageAssigned(a, "Hooked claim");
+  // The page's claim carries an expiry; the session's own claim must lose it.
+  await kata(["claim", ref, "--as", "someone-else", "--ttl", "1h", "--force", "--json"]);
+  expect((await show(ref)).issue.assignment_expires_on).toBeTruthy();
+  await kata(["claim", ref, "--force", "--ttl", "1h", "--json"]);
+  await kata(["meta", "set", ref, "teammate", "lead-mate", "--json"]);
+  expect((await show(ref)).issue.assignment_expires_on).toBeTruthy();
+  await a.core.tools.result(a.ctx, { shell: { command: `kata claim ${ref} --force && kata meta set ${ref} teammate lead-mate` }, details: { exitCode: 0 } });
+  await a.core.tools.idle?.(5000);
+  expect((await show(ref)).issue.assignment_expires_on ?? null).toBeNull();
+  await ok(a, "start", { task });
+  // The claim alone leaves the ticket without this session's teammate, and its item refused.
+  const half = await pageAssigned(a, "Claim alone");
+  await kata(["claim", half.ref, "--force", "--json"]);
+  await a.core.tools.result(a.ctx, { shell: { command: `kata claim ${half.ref} --force` }, details: { exitCode: 0 } });
+  await a.core.tools.idle?.(5000);
+  expect((await call(a, "start", { task: half.task })).failed).toBeTruthy();
+});
+
+test("a ticket item whose ticket another name owns tells a lead without a teammate to claim it, and following that starts the item", async () => {
+  const saved = process.env.KATA_TEAMMATE;
+  delete process.env.KATA_TEAMMATE; delete env.KATA_TEAMMATE;
+  try {
+    const a = lead();
+    await a.plan(["Own step"]);
+    const { ref, task } = await pageAssigned(a, "Assigned to a lead without a teammate");
+    const refused = await call(a, "start", { task });
+    expect(refused.failed).toBeTruthy();
+    if (!needsClaim) return expect(refused.text).not.toContain("kata claim");
+    expect(refused.text).toContain(`run \`kata claim ${ref}\` first.`);
+    expect(refused.text).not.toContain("kata meta set");
+    await kata(["claim", ref, "--force", "--json"]);
+    await ok(a, "start", { task });
+  } finally { process.env.KATA_TEAMMATE = saved; env.KATA_TEAMMATE = saved; }
+});
+
+test("the claim hint also covers a ticket carrying this session's teammate under another owner; another teammate's ticket and an older Kata get none", async () => {
+  const a = lead();
+  await a.plan(["Own step"]);
+  const mine = await pageAssigned(a, "Reassigned on its page", "lead-mate");
+  const theirs = await pageAssigned(a, "Another teammate's", "other-mate");
+  const refusedMine = await call(a, "start", { task: mine.task }), refusedTheirs = await call(a, "start", { task: theirs.task });
+  expect(refusedMine.failed).toBeTruthy();
+  expect(refusedTheirs.failed).toBeTruthy();
+  expect(refusedMine.text.includes("kata claim")).toBe(needsClaim);
+  if (needsClaim) { expect(refusedMine.text).toContain(`run \`kata claim ${mine.ref}\` first.`); expect(refusedMine.text).not.toContain("kata meta set"); expect(refusedMine.text).not.toContain("do not work around it"); }
+  expect(refusedTheirs.text).not.toContain("kata claim");
+  fault.rewrite = (args, out) => args[0] === "version" ? { ...out, stdout: out.stdout.replace(/"version":\s*"[^"]*"/, '"version":"0.26.0"') } : out;
+  try {
+    const old = lead();
+    await old.plan(["Old step"]);
+    const held = await pageAssigned(old, "Seen by an older Kata");
+    const refusedOld = await call(old, "start", { task: held.task });
+    expect(refusedOld.failed).toBeTruthy();
+    expect(refusedOld.text).not.toContain("kata claim");
+  } finally { delete fault.rewrite; }
 });
