@@ -1,0 +1,216 @@
+# Changelog
+
+`kata-codex` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases on `codex-v<version>` tags. Versions use semantic versioning.
+
+## [Unreleased]
+
+### Changed
+
+#### Requirements
+
+- The fix named for a refused Kata build says to check out a release tag before `make install`: Kata 0.27.0 treats a build past a tag as a development build. Thanks to @salmonumbrella ([#440](https://github.com/Dangerboi/kata-plugin/issues/440)).
+
+### Fixed
+
+#### Delegates
+
+- The line for a delegate that works in another project's folder says to create the issue without `--parent` also when Kata 0.27.0 refuses the link with `link_server_mismatch` or `relay_link_unsupported`, where it named only `federated_read_only`. Thanks to @salmonumbrella ([#436](https://github.com/Dangerboi/kata-plugin/issues/436)).
+
+#### Status
+
+- A Codex hook installed before Kata 0.27.0, whose matchers miss forked sessions, reads as `kata hook (user), outdated — run kata agent-hook install codex` (or `(project)`) for both the contract and the attention hook, where it read as "attention only" with the contract and as installed with attention; the startup notice says Kata no longer counts the hook as configured instead of saying the model gets no contract. Thanks to @salmonumbrella ([#434](https://github.com/Dangerboi/kata-plugin/issues/434)).
+
+## [0.6.0] - 2026-12-15
+
+### Fixed
+
+#### Plans
+
+- A session that starts while Kata is unreachable no longer saves an empty plan over its saved one: the lead keeps its saved plan parent and tasks while the plugin retries reading that parent from Kata, and a subagent's report waits for that read instead of making a second plan parent.
+
+#### Delegates
+
+- A subagent that names no plan item now has its final report posted on the plan parent by its own stop, when the lead's session binds within the stop's wait; if that bind fails or runs out of the wait, the report waits for the lead's next event, as before.
+
+## [0.5.0] - 2026-12-15
+
+### Changed
+
+#### Delegates
+
+- A reply or verdict notice names its author as `actor/teammate` and, when Kata 0.27 reports that the reply was written as a different teammate, adds ` (as <teammate>)`, so the lead can tell which delegate or verifier replied. Without that report, the text is unchanged.
+- A subagent's Kata MCP claim, close and other issue writes now go under its teammate on Kata 0.27.0 and later; the hook keeps the Kata version it saw in the session state, and on an older or unknown Kata they run as written; a server that refuses the field on them (a `kata mcp` older than the CLI) is left alone for those writes for 10 minutes (kept in the session state), then tried again, so a server restarted on a newer Kata gets it back (one still old refuses the writes sent before its refusal is learned again); its create, comment and notify keep it throughout. A subagent's calls of these tools are also refused while Bun is missing, like create and comment.
+
+#### Plans
+
+- An `update_plan` step that names a ticket closed as a duplicate or as superseded now says which ticket replaced it ("already closed as duplicate of `<ref>`", "superseded by `<ref>`") and to name that one instead. It needs Kata 0.27 or later; any other close, and an older Kata, keep the earlier text.
+
+### Fixed
+
+#### Delegates
+
+- A subagent rollback's claim re-time waits the larger of 18 s and `KATA_HTTP_TIMEOUT` + 3 s (Kata's own claim budget plus 3 s), up from 5 s, as far as the hook's own time allows; one cut off before Kata answers is retried by the next settle, which re-reads first.
+
+#### Plans
+
+- A hub that cannot be reached (`federation_offline`, exit 7 since Kata 0.27) no longer turns the plan session-local while the local daemon answers. The line saying Kata did not take a change to the plan names the hub and says whether the next change tries again. Kata 0.24-0.26 return it with exit 1, which stays a plain failure.
+- Kata 0.27's `kata close … --confirmed <claim>`, `--refuted <claim>` and `--file <source>:<path>`, and `kata notify … --follow-up <date>`, are read with their values, so the value is no longer taken for the issue the command names.
+
+## [0.4.0] - 2026-12-12
+
+### Added
+
+#### Settings
+
+- `KATA_CODEX_DEBUG` names a file the hooks append the errors they survive to, one line each; `off`, `0`, `false` or `no` is no file. Without it those errors are dropped, as before.
+
+### Changed
+
+#### Install and update
+
+- The hook launcher is `src/run.sh`, no longer `scripts/run.sh`: `hooks/hooks.json` runs it from there, and the documented status check is `sh …/src/run.sh status`. Codex may ask you to trust the changed hooks again in `/hooks`.
+
+#### Contract
+
+- Each session's first hook after an update sends the `update_plan` rules and the plan once more: the record of what the model holds is kept in a new shape.
+- The plan rules and the refusals spell the close-as-wontfix command one way: `kata close <ref> --wontfix --message '…'`.
+
+#### Plans
+
+- A plan that becomes empty sends the lead one line saying so, once; before, the lead kept the last plan it was shown.
+- A step that is new in `update_plan` and arrives as `completed` is refused: send it `pending` first, then close its issue before completing it. It had no issue to close, so it was never tracked.
+- A stop reminder is given again after each prompt of yours, even when the model made no tool call since the last reminder; before, a prompt that left the model idle after a reminder got none.
+
+#### Delegates
+
+- A spawn that names an item another spawn still waiting for its child reserved is refused until that child starts or a minute has passed; before, the later spawn replaced the waiting one. A spawn Codex rejected is replaced by the next spawn of the same `task_name`.
+- The refusal of a spawn that names an item another subagent already holds no longer offers a `Kata task:` line, which a Codex spawn cannot carry (its message is encrypted); it says to wait or name another open item.
+- The `work.attention_msg` a subagent's hand-back leaves on its issue is cut at 400 characters, as the plugin's other attention messages are.
+
+#### Status
+
+- `status.ts` words a Kata that is too old or not a release as `/kata status` does in the other hosts, and runs the Kata that `KATA_CODEX_EXECUTABLE` names the way the hooks do.
+
+### Fixed
+
+#### Settings
+
+- `KATA_CODEX_EXECUTABLE` is read like every other host's executable setting: surrounding spaces are cut and a blank value means `kata`.
+
+#### Plans
+
+- The notice shown when Kata is unreachable and the plan stays local names `update_plan`, this host's own tool, where it said `todo`.
+- A close the plugin itself runs (a dropped item's `wontfix`, a hand-back close) records the Codex session, as a close the model makes does.
+
+#### Delegates
+
+- An issue a subagent of any host holds counts as held, so a plan task or ticket another host's subagent works is no longer offered to a delegate or closed over its head.
+- A Kata call may print up to 256 MiB, where it was 64 MiB, so a plan parent whose delegate reports outgrow that is still read.
+- A subagent's parent-agent metadata is written under `codex.parent_agent_id`, the key the other hosts and the plugin's own reads use, not `codex.parent_agent`.
+- A shell command that sets `KATA_DB`, `KATA_AUTH_TOKEN` or `KATA_DAEMON` for its own Kata call is no longer rewritten to the plan's project, as one that sets `KATA_HOME`, `KATA_SERVER` or `KATA_DSN` already was.
+
+#### Status
+
+- A session that starts while Kata cannot be run, is below the minimum version, is unreachable, or has no contract hook installed now tells the user so once, in the hook's system message, as the other hosts do.
+
+## [0.3.0] - 2026-12-11
+
+### Changed
+
+#### Settings
+
+- `KATA_CODEX_DELEGATES` also reads `0`, `false` and `no` as off. Thanks to @salmonumbrella ([#328](https://github.com/Dangerboi/kata-plugin/issues/328)).
+
+#### Plans
+
+- A plan task's Kata issue has no body unless the item gives one; its parent and phase are in the issue's links and `todo.phase`. Thanks to @salmonumbrella ([#383](https://github.com/Dangerboi/kata-plugin/issues/383)).
+- `todo done` is accepted on a plan task whose Kata issue has an `https` `work.pr_url`: the issue stays open, marked completed and waiting on the merge (`work.attention=needs-human`, with one comment naming the PR), and closes with `kata close --pr <url>` after the merge.
+
+#### Delegates
+
+- A report the plugin posts for a subagent is posted whole, no longer cut at 4000 characters: one over 8,000 characters reaches Kata on stdin, and only a report past 160,000 characters (near Kata's 1 MiB request limit) is cut.
+
+### Fixed
+
+#### Plans
+
+- A folder whose `.kata.toml` names its project only by the legacy `identity` key, with a missing or blank `[project] name`, now counts as that project, as it does for Kata: the identity's last `/`- or `:`-separated segment.
+- A ref inside a word of a non-ASCII project name (`ükata#abcd` when a project `kata` exists) is no longer read as a `kata` ref.
+
+#### Delegates
+
+- A spawn whose text marks the session's plan parent as its task (`task: <parent>`) no longer runs untracked without a word: the lead is told the parent can't be delegated, and the delegate is told it is the lead's plan parent, to read and not close. Thanks to @salmonumbrella ([#384](https://github.com/Dangerboi/kata-plugin/issues/384)).
+
+## [0.2.0] - 2026-12-09
+
+### Changed
+
+#### Status
+
+- With Kata 0.26.0's attention-only hook (`kata agent-hook install codex --contract=false`), the status script's contract row says `attention only (user)` or `attention only (project)` and names the fix, `run kata agent-hook install codex`.
+
+## [0.1.0] - 2026-12-09
+
+First release, contributed by @salmonumbrella ([#204](https://github.com/Dangerboi/kata-plugin/pull/204)).
+
+### Added
+
+#### Requirements
+
+- Start every hook through `scripts/run.sh`, which runs the first Bun 1.4 or later it finds, on the PATH Codex gives hooks and then in the usual install folders. Without one, SessionStart says so and `Bash`, `apply_patch` and `update_plan` calls are denied until Bun is installed, instead of every hook failing unseen.
+
+#### Inbox and attention
+
+- Leave the contract and session attention to Kata's `agent-hook install codex` hook, and add plan, delegate and inbox context.
+- Tell the lead the one-time lines it is owed (a delegate's finding, one that failed or ran untracked, a plan item a spawn made) in its next prompt and in a blocking Stop reason, not only after an `update_plan`; a subagent's hooks never carry them.
+
+#### Install and update
+
+- Document the plugin's install, update and removal with the Codex 0.174.0 commands, what the install writes, and the real installed path of the status script. Rerun `kata agent-hook install codex` after upgrading Kata.
+- Remove session files older than 30 days, and stale lock folders, when a lead session starts.
+
+#### Settings
+
+- Add `KATA_CODEX_DELEGATES=off` to leave spawns that name no plan item untracked. The reference lists every variable the plugin reads.
+
+#### Plans
+
+- Add the Codex command-hook adapter: `update_plan` lists become Kata plan items, and the ref guard covers `Bash` and `apply_patch`.
+- Send the `update_plan` rules and the plan once, and again only when they change or after a context reset (a SessionStart from `resume`, `clear` or `compact`). The plan after an accepted `update_plan` is the rendered plan with refs, not JSON.
+
+#### Delegates
+
+- Track the subagents a lead spawns with Codex 0.174.0's `collaborationspawn_agent`. A spawn names the plan item it works by the item's ref in `task_name` (`kata_plugin_ab12` for `kata-plugin#ab12`), since Codex encrypts the spawn's message. Each child is bound to its spawn by the exact `agent_path` in its rollout, whether it starts before or after the spawn's result; a child whose rollout can't be read stays untracked.
+- Track a spawn whose `task_name` names no plan item: its child gets a plan item of that name in the phase "Codex subagents". A second spawn of the same name reuses the item once the first child has handed it back; while the first child holds it, the second child gets no item of its own and is told the lead tracks the work.
+- Handle Kata's MCP tools (`mcp__<server>__kata_<verb>`): a delegate's `kata_create`, `kata_comment` and `kata_notify` go under its teammate, the lead's `kata_claim` and `kata_close` are seen like their shell forms, and a server that answers with another shape than Kata's is not taught as Kata's.
+
+#### Hooks
+
+- Keep each hook inside Codex's time limit with one deadline: its answer starts as the safe one (a guarded tool refused, anything else none), the work only replaces it, and at the deadline the hook tries to save what it had decided, gives up the lock, prints what stands and ends, so a slow or hung Kata, state file or lock never lets a guarded tool through unchecked or keeps the process running. Waiting for the session's state lock uses the same budget, and a hook that cannot get the lock says what it skipped. Writes of the state file go through one queue and land only while the hook holds the lock.
+- Wait for a lead's Kata claim or close, through the shell or MCP, to be adopted before the hook saves, so a claim binds the plan parent even when Kata is slow.
+- Guard the session lock under contention: it is created with its owner in one step, a stale lock is reaped by renaming it away, a lock older than any hook runs is reaped even when its process id is alive, and a file-system error is reported as itself. A saved state that cannot be parsed is moved aside, and one that cannot be read or moved is an error.
+- Refuse a subagent's Kata MCP write (`kata_create`, `kata_comment`, `kata_notify`, `kata_close`, `kata_claim`) when the hook fails or Bun is missing, as `Bash` is, so it never runs without its teammate.
+- Register the PostCompact hook, so the rules, plan and assignment go out again after a compaction even when no SessionStart reports one. The hooks that carry context set Codex's `additionalContextLimit` to 6000 tokens (Codex's default is about 2500); its effect is not live-measured.
+- Keep a spawn's reservation for a minute, so a child whose start waits for the lock still binds.
+- Run a spawn untracked, with no item made for it, when Kata could not give the plan.
+
+#### Display
+
+- Say Kata's warnings (Kata unreachable, a todo change Kata did not take or refused, a personal inbox address) once, in a `systemMessage` of the lead's next hook.
+
+#### Status
+
+- Read the user's `config.toml` and each `.codex/config.toml` whose layer Codex trusts (from the repository root down to the folder; trust is by exact path: the layer's folder, the project root or a linked worktree's main repository) when deciding whether `update_plan` is enabled; the nearest layer that sets it wins, and the notice and status name the file that decided. Count a session's Stop reminders from the user's last prompt, whatever progress lies between them.
+- Print one row per check in the status script, with the fix beside a failing one: Bun, Kata version, contract and attention hooks, `update_plan`, the state folder, undelivered warnings and the last hook that ran. Tell the lead once per session when `[tools.update_plan]` is not enabled.
+
+#### Development
+
+- Run the hook tests from payloads recorded from Codex 0.174.0, and check every hook output against Codex's generated output schemas.
+
+[Unreleased]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.6.0...HEAD
+[0.6.0]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.5.0...codex-v0.6.0
+[0.5.0]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.4.0...codex-v0.5.0
+[0.4.0]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.3.0...codex-v0.4.0
+[0.3.0]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.2.0...codex-v0.3.0
+[0.2.0]: https://github.com/Dangerboi/kata-plugin/compare/codex-v0.1.0...codex-v0.2.0
+[0.1.0]: https://github.com/Dangerboi/kata-plugin/releases/tag/codex-v0.1.0

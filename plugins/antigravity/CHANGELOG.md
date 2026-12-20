@@ -1,0 +1,184 @@
+# Changelog
+
+## [Unreleased]
+
+### Changed
+
+#### Requirements
+
+- The fix named for a refused Kata build says to check out a release tag before `make install`: Kata 0.27.0 treats a build past a tag as a development build. Thanks to @salmonumbrella ([#440](https://github.com/Dangerboi/kata-plugin/issues/440)).
+
+### Fixed
+
+#### Delegates
+
+- The line for a delegate that works in another project's folder says to create the issue without `--parent` also when Kata 0.27.0 refuses the link with `link_server_mismatch` or `relay_link_unsupported`, where it named only `federated_read_only`. Thanks to @salmonumbrella ([#436](https://github.com/Dangerboi/kata-plugin/issues/436)).
+
+## [0.6.0] - 2026-12-15
+
+### Added
+
+#### Development
+
+- `bun run smoke:antigravity` runs the working tree's plugin in a real headless `agy -p` against a throwaway Kata store and checks the plan, delegate and refusal records its nine scenarios leave. It needs `agy` signed in, uses your own login, counts against the account and does not run in CI.
+
+### Changed
+
+#### Requirements
+
+- Tested with agy 1.5.31 (was 1.5.29). The minimum stays 1.5.23.
+
+### Fixed
+
+#### Plans
+
+- A session that starts while Kata is unreachable no longer saves an empty plan over its saved one: the lead keeps its saved plan parent and tasks while the plugin retries reading that parent from Kata, and a subagent's report waits for that read instead of making a second plan parent.
+
+#### Delegates
+
+- A child started while the lead is unbound now binds the lead first, so it can get the lead's stored plan parent instead of none.
+- A subagent that names no plan item now has its final report posted on the plan parent without waiting for a lead event that may never come (agy sends none at the end of a conversation).
+  - Its Stop binds the lead's session; when that bind fails or runs out of the Stop's wait, a detached process of at most 30 seconds binds the lead and posts the report, once.
+  - That process holds the conversation's lock for at most 10 seconds at a time, with a pause between holds, and steps aside while a waiting lead event keeps polling for it, so a lead event still gets the lock within its 16-second wait.
+  - With Kata down throughout, the report waits for the lead's next event, as before.
+
+## [0.5.0] - 2026-12-15
+
+### Changed
+
+#### Delegates
+
+- A reply or verdict notice names its author as `actor/teammate` and, when Kata 0.27 reports that the reply was written as a different teammate, adds ` (as <teammate>)`, so the lead can tell which delegate or verifier replied. Without that report, the text is unchanged.
+
+#### Plans
+
+- A `task.md` item that names a ticket closed as a duplicate or as superseded now says which ticket replaced it ("already closed as duplicate of `<ref>`", "superseded by `<ref>`") and to name that one instead. It needs Kata 0.27 or later; any other close, and an older Kata, keep the earlier text.
+
+### Fixed
+
+#### Delegates
+
+- A subagent rollback's claim re-time waits the larger of 18 s and `KATA_HTTP_TIMEOUT` + 3 s (Kata's own claim budget plus 3 s), up from 5 s; one cut off before Kata answers is retried by the next settle, which re-reads first.
+
+#### Plans
+
+- A hub that cannot be reached (`federation_offline`, exit 7 since Kata 0.27) no longer turns the plan session-local while the local daemon answers. The line saying Kata did not take a change to the plan names the hub and says whether the next change tries again. Kata 0.24-0.26 return it with exit 1, which stays a plain failure.
+- Kata 0.27's `kata close … --confirmed <claim>`, `--refuted <claim>` and `--file <source>:<path>`, and `kata notify … --follow-up <date>`, are read with their values, so the value is no longer taken for the issue the command names.
+
+## [0.4.0] - 2026-12-12
+
+### Added
+
+#### Settings
+
+- `KATA_ANTIGRAVITY_DEBUG` names a file the hook appends the errors it survives to, one line each; `off`, `0`, `false` or `no` is no file. Without it those errors are dropped, as before.
+
+### Changed
+
+#### Contract
+
+- `rules/AGENTS.md` and the `kata-run` skill are built from the plugin's own wording, so they say what the hook injects, and the close-as-wontfix command is spelled one way: `kata close <ref> --wontfix --message '…'`.
+- The record of what the model was given is kept in a new shape, so each conversation's first model invocation after an update injects the inbox, rules and plan once more.
+
+#### Plans
+
+- A plan that becomes empty sends the lead one line saying so, once; before, the lead kept the last plan it was shown.
+- Ticking `[x]` the last open item that names a ticket is accepted while the ticket is open, as on oh-my-pi: the ticket stays open until you close it once its work is reviewed and merged. It was refused until the ticket was closed.
+
+#### Delegates
+
+- The `work.attention_msg` a subagent's hand-back leaves on its issue is cut at 400 characters, as the plugin's other attention messages are.
+
+#### Display
+
+- A warning the core raises for the user is told to the lead once, and at most ten are kept, so one raised again at every event is no longer repeated; before, every one was queued.
+
+#### Saved state
+
+- Files of conversations untouched for 30 days (and the root file of each child they started) are removed at a lead's SessionStart; the plugin never removed them before. The cross-process lock is the one Codex uses, which closes a race in which one event could remove another's lock.
+
+### Fixed
+
+#### Settings
+
+- `KATA_EXECUTABLE` is read like every other host's executable setting: surrounding spaces are cut and a blank value means `kata`.
+
+#### Plans
+
+- The notice shown when Kata is unreachable and the plan stays local names `task.md`, this host's own tool, where it said `todo`.
+- The stop-reminder count starts again at the first model invocation after a turn that ended with no reminder owed. It was never reset, so after three reminders a conversation was never reminded again; agy sends no event for your prompt, so a turn's end is where the count restarts.
+- A stop reminder waits for the lead to make progress since the last one: a tool call agy runs this plugin's hooks for (file writes and edits, shell commands, subagent calls and messages; not file reads) or a prompt of yours. The lead no longer gets all three in a row for turns of text alone.
+
+#### Delegates
+
+- An issue a subagent of any host holds counts as held, so a plan task or ticket another host's subagent works is no longer offered to a delegate or closed over its head.
+- A Kata call may print up to 256 MiB, where it was 64 MiB, so a plan parent whose delegate reports outgrow that is still read.
+- A shell command that sets `KATA_DB`, `KATA_AUTH_TOKEN` or `KATA_DAEMON` for its own Kata call is no longer rewritten to the plan's project, as one that sets `KATA_HOME`, `KATA_SERVER` or `KATA_DSN` already was.
+
+#### Status
+
+- The lead is told once, at its first event of a conversation (and again after it sat idle), when Kata cannot be run, is below the minimum version, or is unreachable. The missing-contract-hook line takes the wording the other hosts use, and a resumed conversation does not repeat a notice it already gave.
+
+#### Saved state
+
+- A conversation whose saved state cannot be parsed is moved aside (`<id>.json.corrupt-<time>`) and starts again, with a line on stderr. Every event of it was answered `ask` for good before.
+
+## [0.3.0] - 2026-12-11
+
+### Changed
+
+#### Plans
+
+- A plan task's Kata issue has no body unless the item gives one; its parent and phase are in the issue's links and `todo.phase`. Thanks to @salmonumbrella ([#383](https://github.com/Dangerboi/kata-plugin/issues/383)).
+- `todo done` is accepted on a plan task whose Kata issue has an `https` `work.pr_url`: the issue stays open, marked completed and waiting on the merge (`work.attention=needs-human`, with one comment naming the PR), and closes with `kata close --pr <url>` after the merge.
+
+#### Delegates
+
+- A report the plugin posts for a delegate is posted whole, no longer cut at 4000 characters: one over 8,000 characters reaches Kata on stdin, and only a report past 160,000 characters (near Kata's 1 MiB request limit) is cut.
+
+### Fixed
+
+#### Plans
+
+- A folder whose `.kata.toml` names its project only by the legacy `identity` key, with a missing or blank `[project] name`, now counts as that project, as it does for Kata: the identity's last `/`- or `:`-separated segment.
+- A ref inside a word of a non-ASCII project name (`ükata#abcd` when a project `kata` exists) is no longer read as a `kata` ref.
+
+#### Delegates
+
+- A spawn whose text marks the session's plan parent as its task (`task: <parent>`) no longer runs untracked without a word: the lead is told the parent can't be delegated, and the delegate is told it is the lead's plan parent, to read and not close. Thanks to @salmonumbrella ([#384](https://github.com/Dangerboi/kata-plugin/issues/384)).
+
+## [0.2.0] - 2026-12-09
+
+### Changed
+
+#### Contract
+
+- With Kata 0.26.0's attention-only hook (`kata agent-hook install antigravity --contract=false`), the missing-hook notice says `attention only (user)` or `attention only (project)` and names the fix, `run kata agent-hook install antigravity`.
+
+## [0.1.0] - 2026-12-09
+
+First release, contributed by @salmonumbrella ([#178](https://github.com/Dangerboi/kata-plugin/pull/178)).
+
+### Added
+
+#### Plans
+
+- Mirror the lead's `task.md` checklist into Kata issues under one parent, once agy reports the write. `[x]` is refused until the item's issue is closed with evidence, and an item that starts with `<project>#<short_id>:` works that ticket.
+
+#### Delegates
+
+- Bind an `invoke_subagent` child to the plan item its prompt names, by the conversation id its spawn result gives. Its report and its stop hand the work back; any other subagent runs untracked.
+
+#### Prompts and guards
+
+- Inject the plan rules, the plan, the inbox and a subagent's assignment at model invocations, and remind the lead of open items when it stops idle.
+- Say, in the last line of the first step the plugin injects, when Kata's contract hook for Antigravity is missing (Kata 0.25.0 or later supplies it), and read Kata's hook again when a conversation resumes after 10 idle minutes (the line is shown again only when it differs from the last one shown). Inject each prompt section only when it changed, and answer within 20 seconds, because agy abandons a hook after about 30: a `kata show` of a ticket item that does not answer in 10 seconds (a single-process `kata`; a wrapper that keeps its output open runs to the 20-second budget) leaves the tick to `ask`.
+- Refuse Kata refs in Git messages and repository writes, record the conversation on `kata close`, and read a shell command's exit code from its result.
+
+[Unreleased]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.6.0...HEAD
+[0.6.0]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.5.0...antigravity-v0.6.0
+[0.5.0]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.4.0...antigravity-v0.5.0
+[0.4.0]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.3.0...antigravity-v0.4.0
+[0.3.0]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.2.0...antigravity-v0.3.0
+[0.2.0]: https://github.com/Dangerboi/kata-plugin/compare/antigravity-v0.1.0...antigravity-v0.2.0
+[0.1.0]: https://github.com/Dangerboi/kata-plugin/releases/tag/antigravity-v0.1.0
