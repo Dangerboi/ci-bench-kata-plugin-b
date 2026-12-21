@@ -1,0 +1,21 @@
+{
+  "name": "kata-plugin",
+  "owner": {
+    "name": "Dangerboi"
+  },
+  "plugins": [
+    {
+      "name": "kata",
+      "description": "Kata work tracking for oh-my-pi",
+      "source": "./plugins/oh-my-pi"
+    },
+    {
+      "name": "kata-pi",
+      "description": "Kata work tracking for pi",
+      "source": "./plugins/pi"
+    }
+  ],
+  "metadata": {
+    "description": "Kata work tracking for coding agents"
+  }
+}
