@@ -1034,7 +1034,7 @@ function todoNoticeLine(n, advice = TODO_ADVICE) {
     case "lead":
       return n.line;
     case "unresolved":
-      return `Kata: item "${n.content.replace(/\s+/g, " ").trim()}" is not tracked: ${n.why === "missing" ? `${n.ref} was not found (kata show)` : n.why === "closed" ? n.successor ? `${n.ref} is already closed as ${closedAs(n.successor)}${n.successor.open ? `; name ${n.successor.ref} as the ticket instead` : `, which is closed too, and the plugin never reopens a ticket`}` : `${n.ref} is already closed, and the plugin never reopens a ticket` : `${n.ref} is held by another actor, teammate or session`}. ${advice.unresolved}`;
+      return `Kata: item "${n.content.replace(/\s+/g, " ").trim()}" is not tracked: ${n.why === "missing" ? `${n.ref} was not found (kata show)` : n.why === "closed" ? n.successor ? `${n.ref} is already closed as ${closedAs(n.successor)}${n.successor.open ? `; name ${n.successor.ref} as the ticket instead` : `, which is closed too, and the plugin never reopens a ticket`}` : `${n.ref} is already closed, and the plugin never reopens a ticket` : `${n.ref} is held by another actor, teammate or session${n.hint ? `. ${n.hint.replace(/\.+$/, "")}` : ""}`}. ${advice.unresolved}`;
     case "finding":
       return `Kata: ${n.name} ${n.outcome === "failed" ? "failed" : n.outcome === "aborted" ? "was aborted on" : "finished"} ${n.ref}; its finding is ${n.handle}`;
     case "delegate-failed":
@@ -1155,6 +1155,7 @@ var ownership = {
   teammate: (ref, assigned, own) => `Kata issue ${ref} belongs to teammate ${assigned || "(none)"}, not ${own || "(none)"}`,
   lost: (ref, actor) => `Kata issue ${ref} is no longer owned by ${actor}`,
   notOwned: (ref, actor, teammate) => `Kata issue ${ref} is not owned by actor ${actor} and teammate ${teammate || "(none)"}`,
+  claimHint: (ref, owner, teammate) => `It is owned by ${owner}. If it was assigned to you on its Kata page (a local Kata only), run \`kata claim ${ref}${teammate ? ` && kata meta set ${ref} ${teammate.key} ${teammate.value}` : ""}\` first.`,
   noRevision: (ref) => `Kata issue ${ref} has no valid metadata revision`,
   expiryChanged: (ref) => `Kata issue ${ref} changed while its claim expiry was being dropped`,
   claimChanged: (ref) => `Kata issue ${ref} changed while its claim was held`,
@@ -1231,7 +1232,7 @@ var delegatedDoneLine = (content, ref) => `"${content}" is delegated as ${ref}: 
 var closeFirstLine = (content, ref) => `"${content}" is open in Kata as ${ref}. Close it first: ${closeCommand(ref)}.`;
 var delegatedTicketLine = (content, ticket) => `"${content}" works ticket ${ticket}, which is delegated: its subagent holds it. Leave it, or wait for the subagent to finish.`;
 var closeTicketFirstLine = (content, ticket) => `"${content}" is the last open item of ticket ${ticket}, which is open in Kata. Close the ticket first: ${closeCommand(ticket)}.`;
-var ticketNotWritableLine = (content, why) => `"${content}": ${why}. Leave the item open or drop it from your list, or ask the user to free the ticket; do not work around it.`;
+var ticketNotWritableLine = (content, why, claimable = false) => `"${content}": ${why}. ${claimable ? "Otherwise leave" : "Leave"} the item open or drop it from your list, or ask the user to free the ticket${claimable ? "" : "; do not work around it"}.`;
 var listedTwiceLine = (content, list) => `"${content}" is listed more than once in ${list}. Give each task its own title.`;
 var newItemDoneLine = (content, list) => `"${content}" is not in ${list} yet: add it as pending first, then close its issue with kata close before marking it done.`;
 var HUB_UNREACHABLE = "Kata's hub is unreachable, so the call may not have gone through. Call it again once the hub answers.";
@@ -5305,9 +5306,9 @@ function createDelegates(env) {
       if (isUnusable(error))
         throw error;
       if (isKataCode(error, "issue_not_found")) {
-        throw new Refusal(taskPosition(text, found.ref) ? `${which} marks ${found.ref} as its task, but Kata has no such issue (${messageOf(error)}). Fix the ref; if ${found.ref} is only cited (a GitHub ref, say), do not mark it as the task.` : `${which} names ${found.ref}, which cannot be delegated: ${messageOf(error)}. If ${found.ref} is only cited, mark the work with "task: <ref>" or quote a plan item's title; the other refs are then context.`, undefined, found.ref);
+        throw new Refusal(taskPosition(text, found.ref) ? `${which} marks ${found.ref} as its task, but Kata has no such issue (${messageOf(error)}). Fix the ref; if ${found.ref} is only cited (a GitHub ref, say), do not mark it as the task.` : `${which} names ${found.ref}, which cannot be delegated: ${messageOf(error).replace(/\.+$/, "")}. If ${found.ref} is only cited, mark the work with "task: <ref>" or quote a plan item's title; the other refs are then context.`, undefined, found.ref);
       }
-      throw new Refusal(`${which} names ${found.ref}, which cannot be delegated: ${messageOf(error)}. If ${found.ref} is only cited, mark the work with "task: <ref>" or quote a plan item's title; the other refs are then context.`);
+      throw new Refusal(`${which} names ${found.ref}, which cannot be delegated: ${messageOf(error).replace(/\.+$/, "")}. If ${found.ref} is only cited, mark the work with "task: <ref>" or quote a plan item's title; the other refs are then context.`);
     }
     found.title ??= ticket.title;
   }
@@ -7432,9 +7433,11 @@ function createAppliedLists(timers) {
 // core/issue-guard.ts
 class OwnershipRefused extends Error {
   why;
+  advice;
   constructor(why, advice = "") {
     super(`${why}; no work metadata was written.${advice ? ` ${advice}` : ""}`);
     this.why = why;
+    this.advice = advice;
   }
 }
 function createIssueGuard(deps) {
@@ -7526,8 +7529,10 @@ function createIssueGuard(deps) {
     if (issue.status !== "open" && !(allowClosed && issue.status === "closed"))
       throw new OwnershipRefused(ownership.closed(ref));
     const assignedTeammate = teammateOf(issue);
+    const pageAssigned = (i) => i.status === "open" && !!i.owner && i.owner !== currentActor && (!teammateOf(i) || teammateOf(i) === teammate) && lead && !who?.delegate && releaseTakesTeammate(kata.release()?.version);
+    const hint = (i) => ownership.claimHint(ref, i.owner, teammate && teammateOf(i) !== teammate ? { key: META.teammate, value: teammate } : undefined);
     if (assignedTeammate !== teammate && (issue.owner || assignedTeammate))
-      throw new OwnershipRefused(ownership.teammate(ref, assignedTeammate, teammate));
+      throw new OwnershipRefused(ownership.teammate(ref, assignedTeammate, teammate), pageAssigned(issue) ? hint(issue) : "");
     const claimedNow = !issue.owner && mayClaim === true;
     if (claimedNow) {
       await kata.run(job, ["claim", ref, "--if-unowned"], cwd);
@@ -7538,8 +7543,9 @@ function createIssueGuard(deps) {
         issue = await work(job, ref, META.teammate, teammate, cwd, issue);
     }
     const unclaimed = mayClaim === "check" && !issue.owner;
-    if (issue.status !== "open" && !(allowClosed && issue.status === "closed") || !unclaimed && (issue.owner !== currentActor || teammateOf(issue) !== teammate) || !who?.delegate && lead && delegates.heldBy(issue.metadata)) {
-      throw new OwnershipRefused(ownership.notOwned(ref, currentActor, teammate));
+    const heldNow = !who?.delegate && lead && delegates.heldBy(issue.metadata);
+    if (issue.status !== "open" && !(allowClosed && issue.status === "closed") || !unclaimed && (issue.owner !== currentActor || teammateOf(issue) !== teammate) || heldNow) {
+      throw new OwnershipRefused(ownership.notOwned(ref, currentActor, teammate), pageAssigned(issue) && !heldNow ? hint(issue) : "");
     }
     if (!Number.isInteger(issue.revision) || issue.revision < 0)
       throw new OwnershipRefused(ownership.noRevision(ref));
@@ -8807,7 +8813,7 @@ function createNativeMirror(e) {
             debug(error);
             continue;
           }
-          lines.push(ticketNotWritableLine(item.content, error instanceof OwnershipRefused ? error.why : messageOf(error)));
+          lines.push(ticketNotWritableLine(item.content, error instanceof OwnershipRefused ? `${error.why}${error.advice ? `. ${error.advice.replace(/\.+$/, "")}` : ""}` : messageOf(error), error instanceof OwnershipRefused && !!error.advice));
         }
       }
       if (closes.length)
@@ -11526,8 +11532,8 @@ ${task.content}` : task.ref || task.content;
         continue;
       let ticket = checked.get(ref);
       if (!ticket) {
-        const skip = (why, message, at = ref, cause, successor) => {
-          unresolved.push({ item: { content: item.content, ref: at, why, ...successor && { successor } }, message: itemNotCreatedLine(item.content, message), cause });
+        const skip = (why, message, at = ref, cause, successor, hint) => {
+          unresolved.push({ item: { content: item.content, ref: at, why, ...successor && { successor }, ...hint && { hint } }, message: itemNotCreatedLine(item.content, message), cause });
         };
         let shown;
         try {
@@ -11552,7 +11558,7 @@ ${task.content}` : task.ref || task.content;
             const message = `cannot work ${ticket}: ${messageOf(error)}`;
             if (error instanceof KataError || outageOf(error))
               throw new Error(itemNotCreatedLine(item.content, message), { cause: error });
-            skip("held", message, ticket, error);
+            skip("held", message, ticket, error, undefined, error instanceof OwnershipRefused ? error.advice : undefined);
             continue;
           }
         }
