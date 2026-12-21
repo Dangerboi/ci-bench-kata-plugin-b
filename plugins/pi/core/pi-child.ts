@@ -1,0 +1,70 @@
+// Generated from core/pi-child.ts; edit there.
+import { teammateFor, TEAMMATE } from "./delegates";
+import { Refusal, type Reservation } from "./spawn-match";
+import { type Refused } from "./delegate-record";
+import { sessionIdOf, type HostContext } from "./host-types";
+import { isUnusable } from "./kata-cli";
+import { archiveId } from "./settings";
+import type { ChildLead, KataCore } from "./core-api";
+import { slug, type Binding } from "./model";
+
+export type ChildParent = { sessionId: string; ref?: string; workspace: string; label?: string; teammate: string;
+	// The lead's session inbox (`<actor>/<name>`) when it has one: where a hand-back's notice goes.
+	inbox?: string;
+	// The teammate of the child that re-exported the lead's marker.
+	via?: string };
+
+const CHILD_NAME_LIMIT = 40;
+function childName(sessionName: string | undefined, reserved: Reservation | undefined, id: string): string {
+	const short = (text: string | undefined) => text?.slice(0, CHILD_NAME_LIMIT).replace(/[-._\s]+$/, "") || undefined;
+	return short(sessionName?.trim()) ?? short(slug(reserved?.title)) ?? `pi-${id.replace(/[^a-z0-9]/gi, "").slice(-6).toLowerCase()}`;
+}
+
+// What a join decided: the child's identity, to set for every later Kata call (bash included) before `begin` runs; `parent`, when the join had to
+// find or make the lead's automatic parent, to keep on the lead's marker; and `begin`, which applies the lead's record of the child and binds its session.
+type Joined = { teammate: string; inbox: string; parent?: { ref: string; label?: string }; begin(): Promise<void> };
+
+interface PiChildDeps {
+	namespace: string;
+	core: Pick<KataCore, "child"> & { delegates: Pick<KataCore["delegates"], "agentOf" | "apply" | "check" | "resume"> };
+	sessionName(): string | undefined;
+	// The teammate the lead chose for this child, as the environment holds it, if any.
+	chosenTeammate(): string | undefined;
+	debug(error: unknown): void;
+}
+
+export function createPiChild(deps: PiChildDeps) {
+	const { core } = deps;
+
+	async function join(ctx: HostContext, parent: ChildParent, prompt: string): Promise<Joined> {
+		const known = core.delegates.agentOf(ctx);
+		if (known) {
+			const inbox = await core.child.inbox(known.teammate, known.binding?.workspace ?? parent.workspace, known.ref ?? parent.ref);
+			return { teammate: known.teammate, inbox, begin: async () => { await core.delegates.resume(known.id, prompt); await core.child.bind(ctx); } };
+		}
+		const id = sessionIdOf(ctx);
+		if (!id) throw new Error("Pi child needs a real session identity before tracking work.");
+		const lead: ChildLead = { sessionId: parent.sessionId, workspace: parent.workspace, teammate: parent.teammate, label: parent.label };
+		const made = parent.ref ? undefined : await core.child.parent(lead);
+		const ref = parent.ref ?? made?.ref;
+		if (!ref) throw new Error("Pi child parent identity is unavailable.");
+		const label = parent.label ?? made?.label;
+		// The lead may have moved the parent since it exported its marker: the child's issue goes where the parent lives now.
+		const binding: Binding = { parent: await core.child.pin(ref, parent.workspace), workspace: parent.workspace, sessionId: parent.sessionId, auto: false, label };
+		const chosen = deps.chosenTeammate() || "";
+		const kept = chosen && chosen !== parent.teammate && chosen !== parent.via && TEAMMATE.test(chosen) ? chosen : undefined;
+		const salt = `${parent.teammate || deps.namespace}:${parent.sessionId}:${id}`;
+		// A check Kata could not run decides nothing: the child starts undecided and its next use decides it.
+		let reserved: Reservation | undefined, untracked = false, refused: Refused | undefined;
+		try { reserved = (await core.delegates.check([prompt], id, { parent: binding.parent, workspace: binding.workspace, label: binding.label, leadTeammate: parent.teammate, leadSession: parent.sessionId }))[0]; }
+		catch (error) { deps.debug(error); if (error instanceof Refusal) refused = { targets: error.targets }; else if (!isUnusable(error)) untracked = true; }
+		const name = childName(deps.sessionName(), reserved, id);
+		const teammate = kept ?? teammateFor(name, salt);
+		const inbox = await core.child.inbox(teammate, binding.workspace, binding.parent);
+		const started = { type: "started" as const, id, sessionId: id, archiveId: archiveId(deps.namespace, id), leadSessionId: parent.sessionId, leadTeammate: parent.teammate, leadInbox: parent.inbox, teammate, text: prompt,
+			name, description: prompt.split("\n").find(l => l.trim())?.trim(), parent: binding.parent, workspace: binding.workspace, parentLabel: binding.label, call: id, untracked, refused };
+		return { teammate, inbox, parent: made && { ref: made.ref, label }, begin: async () => { await core.delegates.apply(started); await core.child.bind(ctx); } };
+	}
+
+	return { join };
+}
