@@ -1,0 +1,699 @@
+// omp-kata: the adapter between oh-my-pi's extension API and the Kata core. What it does is described in docs/reference/oh-my-pi.md.
+
+import { createAsides } from "../core/asides";
+import { createKataCore } from "../core/kata-core";
+import { entrySession, isCoreEntry } from "../core/saved-state";
+import { left } from "./left-state";
+import { NATIVE_TODO_COMMANDS } from "../core/todo-tool";
+import { itemRow, NATIVE_WORDING, REWRITTEN_NOTE, TODO_WORDING } from "../core/wording";
+import { guardCall } from "./guard-call";
+import { execKata, nodePlatform, spawnDetached, spawnEvents } from "../core/node-host";
+import { exportTranscript, hostExec, listedSchema, startMain, toolResultOf } from "../core/pi-host";
+import { registerKataCommand } from "../core/kata-command";
+import { exportedTranscript, headerOf, sessionKey } from "./session-file";
+import { meetsMinimum } from "../core/kata-cli";
+import { debugTo, waitAtMost } from "../core/platform";
+import { PLUGIN_VERSION } from "../core/version";
+import { LIMITS } from "../core/limits";
+import path from "node:path";
+import { recordStore, spawnText, type AgentView } from "../core/delegates";
+import { describe } from "../core/delegate-record";
+import { archiveId } from "../core/settings";
+import { textOf } from "../core/model";
+import { forkSourceOf, sessionIdOf as sessionId } from "../core/host-types";
+import { loadPluginSettings, NAMESPACE, resolveSettings, type StoredSettings } from "./settings";
+import { kataCommand, MAIN_ONLY } from "../core/session-status";
+import { selectedBackend, watchBackend } from "./backend-setting";
+import { promptReplay } from "./prompt-replay";
+import { guardedCall, nativeChange } from "./todo-call";
+import * as bus from "./worker-bus";
+import type { DelegateOutcome } from "../core/delegate-record";
+
+const BACKEND_ID = "kata";
+// The first omp that asks a todo backend's `apply`; an older one never refuses the lead's todo calls (see `oldNotice`).
+const OMP_MINIMUM = "19.3.0";
+const TODO = TODO_WORDING.tool;
+
+// How a finished task job or lifecycle status ends its delegate; a status not listed is still running.
+const OUTCOME: Readonly<Record<string, DelegateOutcome>> = { completed: "completed", failed: "failed", aborted: "aborted", cancelled: "aborted" };
+
+// The texts of a task call's spawns, for the delegates it starts. The entry lasts as long as the core keeps what the spawns reserved (see Delegates.check): until the call's result, or for an async call until its background jobs (`jobs`) end.
+// `context`: the text a batch shares among its tasks, read only for a request to leave the issue open (it names no plan item the tasks bind to).
+type TaskCall = { texts: string[]; context?: string; jobs?: Set<string> };
+
+type Kind = "main" | "sub" | "none";
+const kindOf = (ctx: any): Kind => ctx?.agent?.kind === "main" ? "main" : ctx?.agent?.kind === "sub" ? "sub" : "none";
+
+export default function ompKata(pi: any, runtime = { execKata, spawnDetached }) {
+	let stored: StoredSettings = {};
+	const settings = resolveSettings(() => stored);
+	const debug = debugTo(settings.debugFile, nodePlatform.appendFile);
+	const main = (ctx: any) => kindOf(ctx) === "main";
+	const sessionKeyOf = (ctx: { cwd: string; sessionManager?: { getSessionFile?(): string | undefined } } | undefined): string | undefined => {
+		const file = ctx?.sessionManager?.getSessionFile?.();
+		return file ? sessionKey(file, ctx!.cwd) : undefined;
+	};
+	// The context of the latest event: the lifecycle bus carries none. A sub identity that reaches a main-session handler (omp's advisor) never replaces the main one.
+	let seen: any;
+	// Set from `session_before_switch` until the switch lands (`session_switch`) or is known not to have (the main session's next turn): omp emits the former before it aborts the leaving session, whose own events must not publish it again.
+	let switching = false;
+	const see = (ctx: any) => { if (main(ctx) || !seen || !main(seen)) seen = ctx; if (main(ctx)) { if (!switching) bus.publishLive(sessionId(ctx)); left.attach(leadSession, debug); } };
+	const leadSession = () => seen && main(seen) ? sessionId(seen) : undefined;
+	bus.joinBus(debug);
+	bus.observePuts(left.put);
+	const store = recordStore(
+		lead => bus.records.of(lead ?? leadSession()),
+		ctx => {
+			const key = sessionKeyOf(ctx);
+			const record = key ? bus.records.at(key) : undefined;
+			return record?.id === ctx.agent?.id ? record : undefined;
+		},
+		bus.records.put,
+	);
+	const reload = async (ctx: any) => { stored = await loadPluginSettings(ctx.cwd, debug); };
+	const asides = createAsides({ branch: () => seen?.sessionManager?.getBranch?.(), idle: () => seen?.isIdle?.() });
+	const core = createKataCore({
+		platform: nodePlatform,
+		detached: (file, args, opts) => runtime.spawnDetached(file, args, opts, error => debug(`Kata attention skipped: ${String(error)}`)),
+		contextTimers: ctx => typeof ctx?.setTimeout === "function" && typeof ctx.clearTimer === "function" ? { setTimer: (fire, ms) => ctx.setTimeout(fire, ms), clearTimer: handle => ctx.clearTimer(handle) } : undefined,
+		// omp's exec ignores an env option: a close's transcript pair is spawned by `execKata`, without a shell or an env program.
+		exec: hostExec((file, args, options) => pi.exec(file, args, options), (file, args, options) => runtime.execKata(file, args, options)),
+		// The lead's is the pair its session start exported: a switch keeps the leaving session's until its audit has ended. A delegate runs in the lead's
+		// process: its closes carry its own session, never the lead's. Its id is unknown until its session file has a header, and until then its closes record nothing.
+		transcript: ctx => !ctx || main(ctx) ? exportedTranscript()?.id : childSession(store.of(ctx) && describe(store.of(ctx)!).sessionId)?.id,
+		appendEntry: (type, data) => {
+			// A snapshot or finished-delegate entry the core writes for a session that is no longer omp's live main session would land in
+			// the live session's file. Skip it: the core re-derives its state from the branch on resume.
+			const session = entrySession(data);
+			const live = leadSession();
+			if (isCoreEntry(NAMESPACE, type) && live && session !== live) { debug(`skipped ${type} for ${session}: live session is ${live}`); return; }
+			pi.appendEntry(type, data);
+			// A core entry of the session: its sidecar's point moves on, and what the sidecar held is in the session's own state now.
+			if (isCoreEntry(NAMESPACE, type)) { left.wrote(session, () => seen?.sessionManager?.getBranch?.()); left.saved(session); }
+		},
+		leftBehind: left.recall,
+		getSessionName: () => pi.getSessionName?.(),
+		isMain: main,
+		delegateStore: store,
+		get liveInbox() {
+			if (!settings.on("liveInbox") || typeof pi.sendUserMessage !== "function") return undefined;
+			// omp gives no answer when it takes an aside (it keeps a queued one through Esc, but drops one it cannot queue, which rejects the send): a request counts as delivered once the aside is on the session branch (see `before_agent_start`).
+			return { spawn: spawnEvents, deliver: (text: string, done: (committed: boolean) => void) => asides.deliver(() => pi.sendUserMessage(text, { deliverAs: "aside", attribution: "agent" }), text, done) };
+		},
+	}, { settings, pluginVersion: PLUGIN_VERSION, prefetch: true,
+		mirror: true, wording: NATIVE_WORDING, delegateHost: { observes: true } });
+	const taskCalls = new Map<string, TaskCall>();
+	let callsLead: string | undefined;
+	const over = (call: string) => { taskCalls.delete(call); core.delegates.release(call); };
+	const forLead = (id: string | undefined) => {
+		if (callsLead === id) return;
+		taskCalls.clear();
+		core.delegates.releaseAll();
+		callsLead = id;
+	};
+
+	// Delegates whose end the lifecycle events missed: the async-job snapshot says they finished. Read in memory before every session or tool event.
+	// `bus.ends` holds the rule for every path below (see there); the live session is the one the lead's main instance published, so a same-thread subagent instance decides as the lead does.
+	// A reused job id is a new job: the row is told apart by its start time.
+	async function syncJobs(ctx: any) {
+		const snapshot = ctx?.getAsyncJobSnapshot?.();
+		if (!snapshot) return;
+		const live = bus.liveLead(), running: any[] = snapshot.running ?? [], records = bus.records.allInLifecycle().filter(record => main(ctx) || describe(record).leadSessionId === leadOf(ctx)?.id);
+		for (const [call, { jobs }] of taskCalls) {
+			if (jobs && !running.some(job => jobs.has(job.id))) over(call);
+		}
+		// A running row holds a record's end when it is the settled row's own id, or a job of the record's agent that is not another session's: a twin's job of the same agent name (suffixed job id) is the twin's.
+		const holds = (r: any, job: any, record: { id: string }) => {
+			if (r.id === job.id) return true;
+			if (r.agentId !== record.id) return false;
+			const owners = bus.jobOwners(r), lead = describe(record as any).leadSessionId;
+			return !owners || owners.has(lead);
+		};
+		// Record ids already ended in this pass: omp gives a second job of one agent a suffixed id, so the job id alone does not tell a row's records were handled.
+		const handled = new Set<string>();
+		for (const job of snapshot.recent ?? []) {
+			const outcome = job.type === "task" ? OUTCOME[job.status] : undefined;
+			if (!outcome) continue;
+			// A completed or failed row whose id a lead session's own task call returned is that session's: it ends no other lead's record. A row nobody started to the adapter's knowledge (before the plugin loaded, after a restart, another kind of job) may end any lead's record, as `bus.ends` allows.
+			// A cancelled row is never judged by who started it: the cancels omp issues at a switch are every owner's, so `bus.ends` judges it by the live-since time.
+			const owners = job.status === "cancelled" ? undefined : bus.jobOwners(job);
+			// Only when exactly one record between its lifecycle start and exit has the id: with several, the job cannot say whose it is.
+			const matching = records.filter(record => (record.id === job.id || record.id === job.agentId) && (!owners || owners.has(describe(record).leadSessionId))), named = matching.filter(record => !handled.has(record.id));
+			if (matching.length && !named.length) continue;
+			if (named.length > 1) {
+				// With several, one job cannot say whose it is; as many distinct ended jobs of the id as records leave none of them running, whichever job was whose.
+				const mine = (snapshot.recent ?? []).filter((j: any) => j.type === "task" && OUTCOME[j.status] && (j.id === job.id || j.agentId === job.agentId || j.id === job.agentId || j.agentId === job.id));
+				const ended = mine.filter((j: any) => named.every(record => bus.ends(j, record, live)));
+				if (ended.length < named.length || named.some(record => running.some(r => holds(r, job, record)))) { debug(`async job end for ${job.id} held: ${ended.length} ended jobs for ${named.length} records between lifecycle start and exit`); continue; }
+				for (const record of named) handled.add(record.id);
+				const outcomes = ended.map((j: any) => OUTCOME[j.status]!), shared = outcomes.every((o: DelegateOutcome) => o === outcomes[0]) ? outcomes[0]! : "ended";
+				for (const record of named) {
+					bus.exited(record.id, describe(record).sessionId);
+					void core.delegates.apply({ type: "exited", id: record.id, outcome: shared, record });
+				}
+				continue;
+			}
+			const [record] = named;
+			if (record) {
+				if (!bus.ends(job, record, live)) continue;
+				if (running.some(r => holds(r, job, record))) continue;
+				handled.add(record.id);
+				bus.exited(record.id, describe(record).sessionId);
+				void core.delegates.apply({ type: "exited", id: record.id, outcome, record });
+				continue;
+			}
+			// No record between its lifecycle start and exit (none seen in this process, e.g. records restored on resume): the live lead's own unfinished record with the id, as before, unless the row is another session's.
+			const lead = leadOf(ctx)?.id;
+			if (owners && (lead === undefined || !owners.has(lead))) continue;
+			// `ended` stays false for an idle teammate, so the row id is remembered per record: a row that stays listed exits it once, not on every later sync.
+			const own = bus.records.allOf(lead).find(r => !describe(r).ended && !handled.has(r.id) && (r.id === job.id || r.id === job.agentId) && !bus.rowExited(describe(r).sessionId, bus.jobKey(job)));
+			if (!own || !bus.ends(job, own, live) || running.some(r => holds(r, job, own))) continue;
+			handled.add(own.id);
+			bus.noteRowExit(describe(own).sessionId, bus.jobKey(job));
+			void core.delegates.apply({ type: "exited", id: own.id, outcome });
+		}
+		if (main(ctx)) { bus.pruneLive(); }
+	}
+	// Every handler runs `enter` first, so `seen`, `leadSession()` and the lead's records are right when it reads them.
+	const enter = async (ctx: any) => { see(ctx); await syncJobs(ctx); };
+	// `before` runs after `see` and ahead of the leading job sync, for what that sync must already know.
+	const on = (name: string, handler: (event: any, ctx: any) => unknown, before?: (event: any, ctx: any) => void) => {
+		pi.on(name, async (event: any, ctx: any) => { see(ctx); before?.(event, ctx); await syncJobs(ctx); return handler(event, ctx); });
+	};
+
+	// omp's context and session manager are class instances with private fields, so the view is a plain object (never Object.create or a spread): a method only works called on the original.
+	// The caller captures the branch and header before its first await, as the originals answer for omp's CURRENT session and leaf; the view answers from those copies, except `getEntries`, the one live read.
+	type Header = { parentSession?: unknown } | null | undefined;
+	const boundContext = (ctx: any, id: string | undefined, captured: { branch: unknown[]; header: Header }) => {
+		const bind = (owner: any, name: string) => typeof owner?.[name] === "function" ? owner[name].bind(owner) : undefined;
+		return {
+			cwd: ctx?.cwd, agent: ctx?.agent, ui: ctx?.ui,
+			setTimeout: bind(ctx, "setTimeout"), clearTimer: bind(ctx, "clearTimer"),
+			sessionManager: {
+				getSessionId: () => id,
+				getBranch: () => captured.branch,
+				getHeader: () => captured.header,
+				getEntries: bind(ctx?.sessionManager, "getEntries"),
+			},
+		};
+	};
+
+	// What a backend call works on, read before its first await: a later /new changes what the session manager answers.
+	const captureContext = (ctx: any) => {
+		const sm = ctx?.sessionManager;
+		return boundContext(ctx, sessionId(ctx), { branch: [...(sm?.getBranch?.() ?? [])] as unknown[], header: sm?.getHeader?.() as Header });
+	};
+	// omp's own `todo` tool runs. `apply` refuses a main-session call Kata's rules forbid by returning `{ block, reason }` before omp commits it (a delegate's call is guarded in `tool_call`).
+	// A throw from `apply` is an extension error that fails the call, not a refusal, so `listRefusal` never rejects; a throw in `replace` (the mirror after omp saved) only reports an extension error.
+	pi.registerTodoBackend({
+		id: BACKEND_ID,
+		label: "Kata",
+		description: "Mirrors the todo list into Kata issues",
+		async replace(phases: any, ctx: any) {
+			const bound = captureContext(ctx);
+			// A result waiting for this list must not wait for a pass that never starts: the core is told the list failed.
+			try { await enter(ctx); }
+			catch (error) { debug(error); core.todo.mirrorFailed(bound, phases); return; }
+			await core.todo.mirror(bound, phases);
+		},
+		async apply(change: any, ctx: any) {
+			const bound = captureContext(ctx);
+			await enter(ctx);
+			const reason = await core.todo.listRefusal(bound, change.previous, change.next, { op: change.op });
+			if (reason) return { block: true, reason };
+		},
+	});
+
+	let noticeFor: string | undefined;
+	// The last backend omp reported: a transcript presenter must answer at once, so it reads this instead of asking.
+	let backendNow: string | undefined;
+	const kataBackend = async () => backendNow = await selectedBackend(pi.pi.settings, debug);
+	function offNotice(ctx: any, backend: string | undefined) {
+		if (!main(ctx) || backend === undefined || backend === BACKEND_ID) return;
+		const id = sessionId(ctx);
+		if (!id || noticeFor === id) return;
+		noticeFor = id;
+		ctx.ui?.notify?.(`Kata is not tracking your todo list: omp's todo backend is "${backend}". Pick Kata under /settings → Tools → Todos → Todo Backend.`, "warning");
+	}
+	// An omp before 19.3.0 never asks a backend's `apply`, so the lead's todo calls would go unchecked with nothing said: the user is told once per session.
+	// A version omp does not report counts as new enough.
+	let oldFor: string | undefined;
+	function oldNotice(ctx: any, backend: string | undefined) {
+		const version = pi.pi?.VERSION;
+		if (!main(ctx) || backend !== BACKEND_ID || typeof version !== "string" || meetsMinimum(version, OMP_MINIMUM) !== false) return;
+		const id = sessionId(ctx);
+		if (!id || oldFor === id) return;
+		oldFor = id;
+		ctx.ui?.notify?.(`Kata cannot refuse your todo calls: omp ${version} does not ask the todo backend before it commits a call, and the plugin needs omp ${OMP_MINIMUM} or later. The list is still mirrored into Kata. Update omp.`, "warning");
+	}
+	function offWatcher(next: string) { backendNow = next; if (seen) offNotice(seen, next); }
+	// Only a main session shows the off-notice; sub-agent instances never watch.
+	let unwatch: (() => void) | undefined;
+
+	// omp 19.4.0+ asks a transcript presenter how to draw its stop-time todo reminder card (when `extensionRenderers.transcriptPresenters` is on). With Kata as the backend the card names the plan parent and each open item's Kata ref; other blocks are left to omp.
+	// omp asks again on every refresh, so a card keeps the answer it was first drawn with (an `undefined` too), by block id, until the session changes.
+	const cards = new Map<string, OmpTranscriptPresentation>();
+	if (typeof pi.registerTranscriptPresenter === "function") {
+		pi.registerTranscriptPresenter((block: OmpTranscriptBlock): OmpTranscriptPresentation => {
+			if (block?.type !== "event" || block.event?.type !== "todo_reminder" || !block.event.todos) return undefined;
+			if (cards.has(block.id)) return cards.get(block.id);
+			const answer = ((): OmpTranscriptPresentation => {
+				if (backendNow !== BACKEND_ID || !seen || !main(seen)) return undefined;
+				const plan = core.todo.reminder(seen);
+				if (!plan) return undefined;
+				const open = block.event.todos.filter(todo => todo.status === "pending" || todo.status === "in_progress");
+				if (!open.some(todo => plan.refs.get(todo.content))) return undefined;
+				// A ticket item's text already starts with its ticket's ref, so a row that prints a ref shows the action after it; a row with no ref shows the text as written.
+				const rows = open.map(todo => {
+					const ref = plan.refs.get(todo.content);
+					const row = ref ? itemRow(todo.content, ref) : { ref: undefined, text: todo.content };
+					return [row.ref, row.text, `(${todo.status.replace("_", " ")})`].filter(Boolean).join(" ");
+				});
+				return { compact: { label: plan.parent ? `Kata plan ${plan.parent}` : "Kata", rows } };
+			})();
+			cards.set(block.id, answer);
+			return answer;
+		});
+	}
+
+	// omp's own stop-time reminder names the open items by text only, and its text cannot be reworded. With Kata as the backend the plugin steers a hidden message
+	// with the Kata ref of each open item into the turn the reminder continues, so the model closes the issue by ref without searching Kata for it.
+	on("todo_reminder", async (event, ctx) => {
+		if (!main(ctx) || await kataBackend() !== BACKEND_ID || typeof pi.sendMessage !== "function" || !Array.isArray(event.todos)) return;
+		const content = await core.todo.remind(ctx, event.todos);
+		if (content) pi.sendMessage({ customType: "kata-reminder", content, display: false, attribution: "agent" }, { deliverAs: "steer" });
+	});
+
+	// /todo is built in and omp reserves its name; intercept the Kata subcommands before its dispatcher. Every other /todo is omp's.
+	on("input", async (event, ctx) => {
+		if (!main(ctx)) return;
+		const text = event.text.trim();
+		if (event.source !== "extension" && !text.startsWith("/")) core.session.input();
+		const match = /^\/todo\s+(\S+)(?:\s+([\s\S]*))?$/.exec(text);
+		if (match && (NATIVE_TODO_COMMANDS as readonly string[]).includes(match[1]!)) {
+			if (await kataBackend() === BACKEND_ID) {
+				ctx.ui?.notify?.((await core.todo.command(ctx, `${match[1]} ${match[2] ?? ""}`.trim())).text, "info");
+				return { handled: true };
+			}
+		}
+	});
+
+	// /kata is not built in. omp's command context may carry no agent: only the person types a command, so it answers for
+	// the main session the latest event came from.
+	registerKataCommand(pi, {
+		enter,
+		debug,
+		answer: async (args, ctx) => {
+			const at = main(ctx) ? ctx : !ctx?.agent && seen && main(seen) ? seen : undefined;
+			return at ? kataCommand(core.session, at, args, { host: typeof pi.pi?.VERSION === "string" ? `omp ${pi.pi.VERSION}` : undefined }) : { text: MAIN_ONLY, failed: false };
+		},
+	});
+
+	const nextUseOf = (ctx: any): Promise<void> | undefined => {
+		const key = kindOf(ctx) === "sub" ? sessionKeyOf(ctx) : undefined;
+		return key ? bus.nextUse(key, ctx.agent.id) : undefined;
+	};
+	// A worker's copy holds a delegate's record only once the main thread answered: wait for an answer still on its way,
+	// or a tool call made before it is neither reported nor attributed to the delegate's teammate.
+	const recordOf = async (ctx: any) => {
+		const key = bus.onWorker ? sessionKeyOf(ctx) : undefined;
+		if (key) await bus.awaitAnswer(key);
+		return store.of(ctx);
+	};
+
+	const registerLead = (id: string) => bus.registerLead(id, core.delegates, () => { try { return core.tools.refs(seen); } catch (error) { debug(error); return undefined; } });
+	const leadOf = (ctx: any): { id: string; delegates?: bus.DelegateEvents } | undefined => {
+		if (main(ctx)) {
+			const id = sessionId(ctx);
+			if (id && !bus.hasShutDown(id)) registerLead(id);
+			return id ? { id, delegates: core.delegates } : undefined;
+		}
+		const owner = store.of(ctx);
+		if (!owner) return undefined;
+		const { leadSessionId } = describe(owner);
+		return { id: leadSessionId, delegates: bus.leadDelegates(leadSessionId) };
+	};
+
+	// Exits of one id that came without a session file are placed on no record until every record still between its start and exit has one (see `settleUnplacedExits`).
+	function settleUnplaced(id: string, delegates: bus.DelegateEvents): Promise<void> | undefined {
+		const settled = bus.settleUnplacedExits(id);
+		if (!settled) return undefined;
+		return Promise.all(settled.records.map(record => {
+			bus.exited(id, describe(record).sessionId);
+			return delegates.apply({ type: "exited", id, outcome: settled.outcome, record });
+		})).then(() => undefined);
+	}
+
+	// The handler settles once the lifecycle event's own work has: a start when the delegate's assignment has been written, an exit once the live session's drain ended. An exit of another lead session's delegate is recorded on its own record at once; the handler does not wait for it, and its settle happens once that session is live. omp's bus does not wait for the handler.
+	pi.events?.on("task:subagent:lifecycle", (event: any): Promise<void> | undefined => {
+		const ctx = seen;
+		if (!ctx || !event?.id) return;
+		const lead = leadOf(ctx);
+		if (!lead?.delegates) return;
+		if (event.status === "started") {
+			forLead(lead.id);
+			const index = event.index ?? 0;
+			const sessionId = event.sessionFile ? sessionKey(event.sessionFile, ctx.cwd) : `${lead.id}:${event.id}`;
+			// A start for a session file another lead session's record holds goes on that record while it is unfinished, not a new one of this session's; a finished one has nothing to resume, and the live lead starts it.
+			const held = event.sessionFile ? bus.records.at(sessionId) : undefined;
+			const owner = held && describe(held).id === event.id && describe(held).leadSessionId !== lead.id && !describe(held).settled ? held : undefined;
+			bus.releaseOthers(lead.id);
+			bus.started(event.id, sessionId);
+			return lead.delegates.start({
+				id: event.id, sessionId, archiveId: archiveOf(sessionId), leadSessionId: owner ? describe(owner).leadSessionId : lead.id, ...(owner ? { record: owner } : {}),
+				text: spawnText({ prompt: taskCalls.get(event.parentToolCallId)?.texts[index], description: event.description }), context: taskCalls.get(event.parentToolCallId)?.context,
+				description: typeof event.description === "string" && event.description ? event.description : undefined,
+				parentAgentId: ctx.agent?.id, call: event.parentToolCallId, index,
+			});
+		} else if (OUTCOME[event.status]) {
+			noteArchive(lead, event.id, event.sessionFile);
+			// Without a session file the record is the one in the lifecycle set with the id; with several the event cannot say whose it is, so none is exited yet: the exit is counted, and once as many exits came as records are left, all of them have exited.
+			const named = event.sessionFile ? [] : bus.records.inLifecycle(event.id);
+			if (named.length > 1) {
+				debug(`lifecycle exit for ${event.id} without a session file held: ${named.length} records between lifecycle start and exit`);
+				bus.noteUnplacedExit(event.id, OUTCOME[event.status]!);
+				return settleUnplaced(event.id, lead.delegates);
+			}
+			const [only] = named;
+			bus.exited(event.id, event.sessionFile ? sessionKey(event.sessionFile, ctx.cwd) : only ? describe(only).sessionId : `${lead.id}:${event.id}`, { keepHeld: true });
+			// The record the lifecycle event names, found by its session file: after the lead's /new it is not in the live session's store.
+			const held = event.sessionFile ? bus.records.at(sessionKey(event.sessionFile, ctx.cwd)) : only;
+			const exit = lead.delegates.apply({ type: "exited", id: event.id, outcome: OUTCOME[event.status]!, ...(held && describe(held).id === event.id ? { record: held } : {}) });
+			// This exit may have left only records whose exits were already counted.
+			return Promise.all([exit, settleUnplaced(event.id, lead.delegates)]).then(() => undefined);
+		}
+		return undefined;
+	});
+
+	// Every event of a delegate's session, worker threads included, reaches the main thread here. Its report is its last
+	// assistant text, or what it yielded; streaming events are dropped first, since they arrive per token.
+	pi.events?.on("task:subagent:event", (payload: any) => {
+		const event = payload?.event, type = event?.type;
+		if (type !== "message_end" && type !== "tool_execution_start") return;
+		if (seen && typeof payload.id === "string") { const lead = leadOf(seen); if (lead) noteArchive(lead, payload.id, payload.sessionFile); }
+		let text: string | undefined;
+		if (type === "message_end" && event.message?.role === "assistant") text = textOf(event.message.content);
+		// A yield whose `type` is a non-empty list is one section of an incremental result, not the whole report; a string
+		// or null (strict-mode providers) type is terminal.
+		else if (type === "tool_execution_start" && event.toolName === "yield" && !(Array.isArray(event.args?.type) && event.args.type.length > 0)) {
+			// Data wins: backends fill the optional `error` with "" or a placeholder beside real data.
+			const { data, error } = event.args ?? {};
+			text = data !== undefined && data !== null ? (typeof data === "string" ? data : JSON.stringify(data, null, 2))
+				: typeof error === "string" && error.trim() ? `Failed: ${error.trim()}` : undefined;
+		}
+		if (!text?.trim() || !seen || typeof payload.id !== "string") return;
+		const record = runningRecord(payload.id, payload.sessionFile);
+		if (record) void leadOf(seen)?.delegates?.apply({ type: "reported", id: payload.id, text, record });
+	});
+
+	on("tool_call", async (event, ctx) => {
+		await core.tools.call(ctx);
+		const record = kindOf(ctx) === "sub" ? await recordOf(ctx) : undefined;
+		if (record) bus.ranTool(record);
+		const agent = record && core.delegates.agentOf(ctx);
+		const key = bus.onWorker && kindOf(ctx) === "sub" ? sessionKeyOf(ctx) : undefined;
+		const guarded = guardCall(event.toolName, event.input);
+		const refused = guarded && await core.tools.refGuard(ctx, guarded, () => key ? bus.askRefs(key) : undefined);
+		if (refused) return { block: true, reason: refused };
+		switch (event.toolName) {
+			case TODO: return todoCall(event, ctx, agent);
+			case "task": return taskCall(event, ctx);
+			case "bash": return delegateBash(event, ctx, agent);
+			default: return delegateMcp(event, ctx, agent);
+		}
+	});
+
+	async function todoCall(event: any, ctx: any, agent: AgentView | undefined) {
+		if (await kataBackend() !== BACKEND_ID) return;
+		// omp asks a backend's `apply` about the main session's calls only; a tracked delegate's call is guarded here, and the guard waits for
+		// the delegate's queued next use, inside its own time bound.
+		if (main(ctx) || !agent?.offersTodo) return;
+		if (!guardedCall(event.input)) return;
+		const todo = core.delegate(agent.id).todo;
+		const held = await todo.listed(ctx, nextUseOf(ctx));
+		const change = held && nativeChange(held.list, held.plan, event.input);
+		if (!change) return;
+		const reason = await todo.listRefusal(ctx, change.previous, change.next, { op: change.op });
+		if (reason) return { block: true, reason };
+	}
+
+	async function taskCall(event: any, ctx: any) {
+		if (!main(ctx) || !event.toolCallId) return;
+		const items: any[] = Array.isArray(event.input?.tasks) ? event.input.tasks : [event.input];
+		const texts = items.map(item => spawnText({ prompt: item?.task, description: item?.description, name: item?.name }));
+		forLead(leadSession());
+		taskCalls.set(event.toolCallId, { texts, context: typeof event.input?.context === "string" ? event.input.context : undefined });
+		// A spawn Kata could not be asked about runs unreserved: its delegate decides from its text when it starts.
+		const reason = await core.delegates.reserve(texts, event.toolCallId);
+		if (!reason) return;
+		over(event.toolCallId);
+		return { block: true, reason };
+	}
+
+	// Every delegate bash call goes through the delegate rewrite: omp keeps one shell per session, so an identity variable set without
+	// a Kata call in the command still reaches the Kata calls after it. omp writes the rewrite into the delegate's own call, so the
+	// result of its first rewritten call (failed ones too) carries a note saying whose the additions are.
+	const rewrittenCalls = new Map<string, string>(), noted = new Set<string>();
+	async function delegateBash(event: any, ctx: any, agent: AgentView | undefined) {
+		if (kindOf(ctx) !== "sub" || typeof event.input?.command !== "string") return;
+		const id = agent?.id ?? ctx.agent.id;
+		try {
+			const command = await core.shell.route(ctx, event.input.command, { delegate: id, lead: leadSession(), schema: tool => listedSchema(pi, tool) });
+			if (command === event.input.command) return;
+			if (!noted.has(id)) rewrittenCalls.set(event.toolCallId, id);
+			return { input: { ...event.input, command } };
+		}
+		catch (error) { return { block: true, reason: String(error) }; }
+	}
+
+	// A delegate's direct Kata MCP create, comment or message-carrying notify carries its teammate (the bash form is rewritten with the rest of the command, in `delegateBash`).
+	function delegateMcp(event: any, ctx: any, agent: AgentView | undefined) {
+		if (kindOf(ctx) !== "sub") return;
+		const routed = core.mcp.route(ctx, event.toolName, event.input, { delegate: agent?.id ?? ctx.agent.id, lead: leadSession(), schema: () => listedSchema(pi, event.toolName) });
+		return routed && "input" in routed ? { input: routed.input } : undefined;
+	}
+
+	// A delegate's session file starts with a header carrying its own session id, the one AgentsView lists it under.
+	const childSessions = new Map<string, string>();
+	function childSession(file?: string) {
+		if (!file) return undefined;
+		if (!childSessions.has(file)) {
+			const id = headerOf(file, debug)?.id;
+			if (typeof id !== "string" || !id) return undefined;
+			childSessions.set(file, id);
+		}
+		return { agent: NAMESPACE, id: childSessions.get(file)! };
+	}
+
+	// The id AgentsView lists a delegate's session under: its header's id, known once the session file has one.
+	const archiveOf = (file?: string) => { const id = childSession(file)?.id; return id ? archiveId(NAMESPACE, id) : undefined; };
+	// The record a subagent event is for, whichever lead session is live: the one its session file names when omp gives one, else the one record with the id between its lifecycle start and exit. Several: no record. None (no lifecycle start seen, e.g. records restored on resume): the live lead's own record with the id.
+	function runningRecord(id: string, file?: unknown) {
+		const found = bus.records.inLifecycle(id, typeof file === "string" && file ? sessionKey(file, seen?.cwd) : undefined);
+		if (found.length === 0) {
+			// The live lead's own records with the id: one is the record, several leave none (`of` would keep the last put).
+			const own = seen ? bus.records.allOf(leadOf(seen)?.id).filter(record => record.id === id) : [];
+			if (own.length > 1) debug(`subagent event for ${id} dropped: ${own.length} records of the live lead with the id`);
+			return own.length === 1 ? own[0] : undefined;
+		}
+		if (found.length > 1) debug(`subagent event for ${id} dropped: ${found.length} records between lifecycle start and exit`);
+		return found.length === 1 ? found[0] : undefined;
+	}
+	// A delegate whose session header was unreadable at its start tells its lead's core the id once it is; it is looked at until the id is known or can never be (no session file), so the work stays small.
+	// Keyed by the lead's session too: a later session in this process may reuse a delegate id.
+	const archiveSettled = new Set<string>();
+	function noteArchive(lead: { id: string; delegates?: bus.DelegateEvents }, id: string, file?: string) {
+		const record = runningRecord(id, file);
+		if (!record || !lead.delegates) return;
+		const { sessionId, leadSessionId } = describe(record);
+		const settled = `${leadSessionId}:${id}`;
+		if (archiveSettled.has(settled)) return;
+		if (sessionId === `${leadSessionId}:${id}`) { archiveSettled.add(settled); return; }
+		const archive = archiveOf(sessionId);
+		if (!archive) return;
+		archiveSettled.add(settled);
+		void lead.delegates.apply({ type: "archived", id, archiveId: archive, record });
+	}
+
+	// A mixed call (one spawn failed inline, `isError`) still returns the async ids of the jobs it started. The evidence of whose job a row is: this session's task call returned these job ids (never the progress ids, which are agent names; see `jobOwners`). Read from the result, not from `call`: a session's first call can have lost its `taskCalls` entry to the lead change its subagent's start makes.
+	// The identity (id and start time) is the row omp registered: omp registers a job before its call returns, so the snapshot lists it (running, or among the newest settled). An id it does not list was never registered (a mixed call's `asyncSpawns[0].agentId` when every async spawn failed to register) and is not recorded.
+	// Run before the result's leading sync: a job that settled while the call ran would otherwise be judged a job nobody started.
+	const asyncJobIds = (event: any) => event.toolName === "task" && event.details?.async
+		? new Set<string>([event.details.async.jobId, ...Array.isArray(event.details.async.jobIds) ? event.details.async.jobIds : []].filter((id): id is string => typeof id === "string")) : undefined;
+	const noteTaskJobs = (event: any, ctx: any) => {
+		const started = asyncJobIds(event);
+		if (!started) return;
+		// A row another session already recorded is not this call's: a job registered by this call is new to everyone, so a returned id that only matches such a row was never registered by it.
+		const snapshot = ctx?.getAsyncJobSnapshot?.(), lead = leadOf(ctx)?.id, rows: any[] = [...snapshot?.running ?? [], ...snapshot?.recent ?? []].filter(job => { const owners = bus.jobOwners(job); return !owners || (lead !== undefined && owners.has(lead)); }), keys = new Set<string>();
+		for (const id of started) {
+			const row = rows.find(job => job.id === id);
+			if (row) keys.add(bus.jobKey(row));
+		}
+		bus.noteJobs(lead, keys);
+	};
+
+	on("tool_result", async (event, ctx) => {
+		// A todo call's list gets the Kata lines of what its mirror did. The context is read before the first await, as `captureContext` says.
+		const isTodoList = event.toolName === TODO && !event.isError && event.details?.op !== "view" && Array.isArray(event.details?.phases);
+		const captured = isTodoList ? captureContext(ctx) : undefined;
+		const viewed = event.toolName === TODO && !event.isError && event.details?.op === "view" ? captureContext(ctx) : undefined;
+		// A call that ran its spawns inside it is over at its result, and so is one that failed (it spawned nothing). An async
+		// call's background jobs may start their spawns after this result: it stays until they stop running.
+		const call = event.toolName === "task" ? taskCalls.get(event.toolCallId) : undefined;
+		const started = asyncJobIds(event);
+		if (call && started) {
+			call.jobs = started;
+			await syncJobs(ctx);
+		} else if (call) over(event.toolCallId);
+		await core.tools.result(ctx, toolResultOf(event));
+		// The Kata lines for a todo call: what the mirror did for the tasks it dropped or removed, which the model cannot otherwise see.
+		let kataText: string | undefined, planText: string | undefined;
+		// A delegate's todo list is not mirrored by omp (backends are main-session only), so its result carries the list here.
+		if (captured && kindOf(ctx) === "sub" && await kataBackend() === BACKEND_ID) {
+			await recordOf(ctx);
+			const agent = core.delegates.agentOf(ctx);
+			if (agent?.offersTodo) {
+				await nextUseOf(ctx);
+				kataText = (await core.delegate(agent.id).todo.result(ctx, event.details.phases, { applies: true })).notice;
+			}
+		} else if (captured && main(ctx) && await kataBackend() === BACKEND_ID) {
+			// The plan goes out with the list once a pass covering it took the whole list, unless the model already read that text: it then holds the plan and the next prompt skips it.
+			({ notice: kataText, plan: planText } = await core.todo.result(captured, event.details.phases, { plan: true, read: replay.planRead(captured) }));
+			if (planText) replay.planShown(ctx, planText, event.toolCallId);
+		} else if (viewed && main(ctx) && await kataBackend() === BACKEND_ID) {
+			// A view takes no mirror pass or plan: it carries the owed one-time lines (a finding, an untracked delegate, a queued line) and uses them up.
+			kataText = await core.todo.view(viewed, { force: true }) || undefined;
+		}
+		const rewrittenBy = rewrittenCalls.get(event.toolCallId);
+		rewrittenCalls.delete(event.toolCallId);
+		const note = rewrittenBy !== undefined && !noted.has(rewrittenBy) ? (noted.add(rewrittenBy), [{ type: "text", text: REWRITTEN_NOTE }]) : [];
+		// Right after the list (the Kata lines, then the plan), before anything else the result carries.
+		const content = kataText || planText || note.length ? [...event.content, ...kataText ? [{ type: "text", text: kataText }] : [], ...planText ? [{ type: "text", text: planText }] : [], ...note] : event.content;
+		// The main session gets its requests from the host (live aside, or tern-kata's own delivery), so only a delegate checks here.
+		if (main(ctx) || event.toolName === "task" || event.parentToolCallId) return content !== event.content ? { content } : undefined;
+		const notice = core.tools.inbox(ctx);
+		if (notice) {
+			replay.shown(ctx, core.tools.delivered(ctx));
+			return { content: [...content, { type: "text", text: notice }] };
+		}
+		if (content !== event.content) return { content };
+	}, noteTaskJobs);
+	// omp's own todo tracker does the reminding; the mirror keeps Kata in step with it.
+	on("session_stop", (event, ctx) => core.session.settle(ctx, event.signal));
+
+	const replay = promptReplay(core.tools);
+	// omp discards the result of a revive and nothing needs the work.
+	pi.on("before_agent_start", async (event: any, ctx: any) => {
+		if (event.reason === "revive") return;
+		if (main(ctx)) switching = false;
+		await enter(ctx);
+		if (main(ctx)) left.stayed(sessionId(ctx));
+		const prepare = async () => {
+			const { sections } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
+			const backend = await kataBackend();
+			offNotice(ctx, backend);
+			oldNotice(ctx, backend);
+			return replay.build(event, ctx, sections, main(ctx) && backend === BACKEND_ID);
+		};
+		return main(ctx) ? asides.turn(ctx.sessionManager?.getBranch?.(), prepare) : prepare();
+	});
+
+	async function begin(ctx: any, startup = false) {
+		if (main(ctx)) { cards.clear(); replay.forget(ctx); }
+		await reload(ctx);
+		if (!main(ctx)) { await core.session.start(ctx, { after: nextUseOf(ctx) }); return; }
+		const id = sessionId(ctx);
+		if (id) registerLead(id);
+		unwatch ??= watchBackend(offWatcher);
+		const backend = await kataBackend();
+		await startMain(core, ctx, { transcript: () => exportTranscript(nodePlatform.env, NAMESPACE, id), start: () => core.session.start(ctx), startup: () => startup, ui: () => ctx.ui, debug });
+		offNotice(ctx, backend);
+		oldNotice(ctx, backend);
+	}
+
+	on("session_start", (_event, ctx) => { left.prune(sessionId(ctx)); return begin(ctx, true); });
+	// The audit of the session a switch leaves, until it has ended: `begin` waits for it, so the new session's settings, records and transcript never replace the leaving session's while a Kata call is still to run.
+	let leaving: Promise<void> | undefined;
+	// Registered without `on`: its `enter` would move the latest context to the new session before the wait.
+	pi.on("session_switch", async (_event: any, ctx: any) => {
+		if (main(ctx)) { switching = false; bus.publishLive(sessionId(ctx)); asides.contextLost(); }
+		const audit = leaving;
+		if (audit) { await waitAtMost(audit, LIMITS.switchAuditMs, debug, nodePlatform); if (leaving === audit) leaving = undefined; }
+		await enter(ctx);
+		left.switched();
+		return begin(ctx);
+	});
+	// omp emits no shutdown for the session `/new` or `/resume` leaves; this runs while it is still live (omp awaits it), so the audit of its automatic parents reads its own context, settings, records and transcript.
+	// Not for a fork, nor a resume of the session itself or of a fork of it, which keep the plan. A `/new` that omp makes a fork (`parentSession`) says so nowhere in this event: it is audited like a quit.
+	const leave = async (event: any, ctx: any) => {
+		if (!main(ctx) || event.reason === "fork") return;
+		if (event.reason === "resume" && typeof event.targetSessionFile === "string") {
+			const current = ctx.sessionManager?.getSessionFile?.(), id = sessionId(ctx);
+			if (current && path.resolve(event.targetSessionFile) === path.resolve(current)) return;
+			const source = forkSourceOf(headerOf(event.targetSessionFile, debug)?.parentSession);
+			if (source && source === id) return;
+		}
+		const abandon = new AbortController();
+		let start!: () => void;
+		const began = new Promise<true>(resolve => { start = () => resolve(true); });
+		const audit = core.session.leave(ctx, { abandon: abandon.signal, started: () => start() }).catch(debug);
+		// Behind a Kata call of the session that is still running, the audit is not worth holding the switch for.
+		if (!await waitAtMost(began, LIMITS.switchAuditStartMs, debug, nodePlatform)) { abandon.abort(); return; }
+		leaving = audit;
+		await waitAtMost(audit, LIMITS.shutdownMs, debug, nodePlatform);
+	};
+	// Whether a switch cancels the session's jobs: `/new`, a resume of another session file; not a fork, nor a resume of the session's own file.
+	const cancelsJobs = (event: any, ctx: any) => {
+		if (event.reason === "new") return true;
+		if (event.reason !== "resume") return false;
+		const current = ctx.sessionManager?.getSessionFile?.();
+		return !(current && typeof event.targetSessionFile === "string" && path.resolve(event.targetSessionFile) === path.resolve(current));
+	};
+	// An entry fork or branch, and `/btw`, cancel the jobs too and emit this event instead of the switch events, with `reason` "fork", "branch" or "btw"; one that fails or is vetoed stamps like a failed switch.
+	on("session_before_branch", (_event, ctx) => { if (main(ctx)) bus.markLeaving(sessionId(ctx)); });
+	// The lead's own writes to the session it leaves are done here; omp then aborts its subagents, whose changes can still write core entries until the switch has retargeted the session.
+	// The sidecar's point is fixed by `left.switched`, after that.
+	pi.on("session_before_switch", async (event: any, ctx: any) => {
+		// A vetoed or failed switch leaves the session unpublished until its next turn: publish it again, or this sync (and a second attempt's) would end nothing for the leaving session.
+		if (main(ctx)) bus.publishLive(sessionId(ctx));
+		await enter(ctx);
+		// omp cancels the leaving session's jobs next and emits `session_switch` after this returns; `see` publishes the session again at the next turn (`before_agent_start` clears `switching`) if the switch does not happen.
+		if (main(ctx)) { switching = true; bus.publishLive(undefined); if (cancelsJobs(event, ctx)) bus.markLeaving(sessionId(ctx)); }
+		try { await leave(event, ctx); }
+		finally { if (main(ctx)) left.leave(sessionId(ctx), ctx.sessionManager?.getBranch?.()); }
+	});
+	// A branch move leaves the branch the asides were sent from.
+	on("session_branch", async (_event, ctx) => { if (main(ctx)) asides.contextLost(); await reload(ctx); await core.session.branch(ctx); });
+	on("session_tree", (_event, ctx) => { if (main(ctx)) asides.contextLost(); return core.session.tree(ctx); });
+	// The model no longer holds what was said to it before the compaction: the section carries the delivered requests again.
+	// `/clear` resets the context in the same session: what was said before it is gone, as after a compaction.
+	const forgetSaid = (_event: unknown, ctx: any) => { if (main(ctx)) { asides.contextLost(); core.session.forgetTold(); } };
+	on("session_compact", forgetSaid);
+	on("session_clear", forgetSaid);
+	on("agent_end", (_event, ctx) => { if (main(ctx)) asides.turnEnded(); });
+	// The transcript pair is left for the next session_start to overwrite: clearing after a slow cleanup could delete the pair of an instance omp already started in this process.
+	// A main session's shutdown runs the job sync beside the core's shutdown, which omp gives only a short budget: it is registered without `on`, which would run the sync first.
+	pi.on("session_shutdown", async (_event: any, ctx: any) => {
+		// A quit during a `/new` still under way has `switching` set, which only `see` reads: the session is published here anyway, so the sync below judges its delegates as the live lead's.
+		see(ctx);
+		// A quit after a vetoed switch has the session unpublished: the sync below still judges its delegates as the live lead's.
+		if (main(ctx)) { asides.contextLost(); bus.publishLive(sessionId(ctx)); }
+		if (!main(ctx)) {
+			await syncJobs(ctx);
+			await core.session.shutdown(ctx);
+			replay.forget(ctx);
+			return;
+		}
+		const shutdown = core.session.shutdown(ctx);
+		try { await syncJobs(ctx); }
+		finally {
+			try { await shutdown; } finally {
+				unwatch?.();
+				unwatch = undefined;
+				replay.forget(ctx);
+				const id = sessionId(ctx);
+				if (id) bus.releaseLead(id);
+			}
+		}
+	});
+}
