@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024"],
+    "noUnusedLocals": true,
+    "types": ["node", "bun"]
+  },
+  "include": [
+    "**/*.ts",
+    "../plugins/claude-code/types",
+    "../plugins/oh-my-pi/types/omp-host.d.ts"
+  ],
+  "exclude": []
+}
