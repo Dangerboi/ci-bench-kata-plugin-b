@@ -608,6 +608,95 @@ test("a conversation resumed after a long idle reads Kata's hook again", async (
   });
 });
 
+// The switch that has the plugin supply what Kata's hook does not, with KATA_REF set for the attention it starts.
+async function withSwitch<T>(ref: string, run: () => Promise<T>): Promise<T> {
+  const saved = process.env.KATA_REF;
+  process.env.KATA_ANTIGRAVITY_CONTRACT = "on";
+  process.env.KATA_REF = ref;
+  try { return await run(); } finally {
+    delete process.env.KATA_ANTIGRAVITY_CONTRACT;
+    if (saved === undefined) delete process.env.KATA_REF; else process.env.KATA_REF = saved;
+  }
+}
+const statusOf = (contract: boolean, attention: boolean) => JSON.stringify({ harnesses: [{ harness: "antigravity", configured: { contract, attention_start: attention, attention_end: false } }] });
+const attentionCalls = (wrapper: ReturnType<typeof kataWrapper>) => wrapper.kataCalls().filter(call => call.startsWith("agent-hook attention-native antigravity"));
+const CONTRACT = "Use kata for requested changes";
+
+test("with KATA_ANTIGRAVITY_CONTRACT on and no Kata hook, the lead's SessionStart carries the contract once and starts KATA_REF's attention, and a child gets neither", async () => {
+  const ref = await ticketRef("Plugin-attended agy lead", { body: "Attended by the plugin." });
+  const lead = conversation(), child = conversation(lead.id);
+  const fake = hookKata("supply-none", statusOf(false, false));
+  await withSwitch(ref, () => withKata(fake.path, async () => {
+    expect(injected(await lead.event("SessionStart"))).toContain(CONTRACT);
+    const first = injected(await firstTurn(lead));
+    expect(first).not.toContain(CONTRACT);
+    expect(first).not.toContain(MISSING);
+    expect(await child.event("SessionStart")).toEqual({});
+    expect(injected(await firstTurn(child))).not.toContain(CONTRACT);
+  }));
+  const calls = attentionCalls(fake);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toStartWith(`agent-hook attention-native antigravity start --session ${lead.id} --ref ${ref}`);
+});
+
+test("with KATA_ANTIGRAVITY_CONTRACT on, Kata's attention-only hook keeps attention and the plugin supplies the contract; an unclear status gets neither and is told", async () => {
+  const ref = await ticketRef("Split agy lead", { body: "Attention by Kata's hook." });
+  const split = conversation();
+  const attentionOnly = hookKata("supply-split", statusOf(false, true));
+  await withSwitch(ref, () => withKata(attentionOnly.path, async () => {
+    expect(injected(await split.event("SessionStart"))).toContain(CONTRACT);
+    expect(injected(await firstTurn(split))).not.toContain(MISSING);
+  }));
+  expect(attentionCalls(attentionOnly)).toEqual([]);
+  const unclear = conversation();
+  const broken = hookKata("supply-unclear", "not json\n");
+  await withSwitch(ref, () => withKata(broken.path, async () => {
+    expect(injected(await unclear.event("SessionStart"))).not.toContain(CONTRACT);
+    const first = injected(await firstTurn(unclear));
+    expect(first).not.toContain(CONTRACT);
+    expect(first).toContain("it is unclear whether Kata's antigravity hook supplies the Kata contract");
+    expect(first).toContain("it is unclear whether Kata's antigravity hook supplies session attention");
+  }));
+  expect(attentionCalls(broken)).toEqual([]);
+  const full = conversation();
+  const installed = hookKata("supply-full", statusOf(true, true));
+  await withSwitch(ref, () => withKata(installed.path, async () => {
+    expect(injected(await full.event("SessionStart"))).not.toContain(CONTRACT);
+    const first = injected(await firstTurn(full));
+    expect(first).not.toContain(CONTRACT);
+    expect(first).not.toContain("it is unclear");
+  }));
+  expect(attentionCalls(installed)).toEqual([]);
+  // An entry Kata no longer counts (written before Kata 0.27.0) is as unclear as an unreadable status.
+  const stale = conversation();
+  const outdated = hookKata("supply-outdated", JSON.stringify({ harnesses: [{ harness: "antigravity", configured: { contract: false, attention_start: false, attention_end: false }, user: { entries: [{ kind: "contract", event: "SessionStart" }, { kind: "attention", event: "SessionStart" }] } }] }));
+  await withSwitch(ref, () => withKata(outdated.path, async () => {
+    expect(injected(await stale.event("SessionStart"))).not.toContain(CONTRACT);
+    expect(injected(await firstTurn(stale))).toContain("it is unclear whether Kata's antigravity hook supplies the Kata contract");
+  }));
+  expect(attentionCalls(outdated)).toEqual([]);
+});
+
+test("with KATA_ANTIGRAVITY_CONTRACT on, a contract that failed at SessionStart is still due, and the switch turned off stops it", async () => {
+  const ref = await ticketRef("Contract retry agy lead", { body: "The contract fails first." });
+  const c = conversation();
+  const failing = hookKata("supply-contract-fails", statusOf(false, false));
+  failing.answer("agent-contract-hook*", "not json\n");
+  await withSwitch(ref, () => withKata(failing.path, async () => {
+    expect(injected(await c.event("SessionStart"))).toContain("quickstart --format contract");
+  }));
+  const working = hookKata("supply-contract-works", statusOf(false, false));
+  await withKata(working.path, async () => {
+    process.env.KATA_ANTIGRAVITY_CONTRACT = "off";
+    try { expect(injected(await firstTurn(c))).not.toContain(CONTRACT); } finally { delete process.env.KATA_ANTIGRAVITY_CONTRACT; }
+    expect(working.kataCalls().filter(call => call.startsWith("agent-contract-hook"))).toEqual([]);
+  });
+  await withSwitch(ref, () => withKata(working.path, async () => {
+    expect(injected(await firstTurn(c, 1))).toContain(CONTRACT);
+    expect(injected(await firstTurn(c, 2))).not.toContain(CONTRACT);
+  }));
+});
+
 test("the plan rules are injected once; a changed plan injects only the plan", async () => {
   const c = await planned("- [ ] Count files\n");
   expect(injected(await firstTurn(c))).toContain("is mirrored into Kata");
