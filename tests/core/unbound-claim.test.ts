@@ -1,0 +1,271 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { delegatesFixture } from "./delegates-fixture";
+import { daemonUnavailable } from "../support/kata-errors";
+
+// A shell claim the plugin does not read as binding: a delegate adopts the issue instead of opening a parent, and the lead is told it did not bind.
+const { kata, show, fault, sessionParents, lead, LEAD, ticketRef, reportsOf } = delegatesFixture();
+// A claim by the lead's actor, with the teammate mark the plugin's own writes give an issue it holds.
+const claim = async (ref: string) => { await kata(["claim", ref, "--json"]); await kata(["meta", "set", ref, "teammate", LEAD, "--json"]); };
+
+const claimResult = (a: ReturnType<typeof lead>, command: string, exit = 0, content = "") =>
+  a.core.tools.result(a.ctx, { shell: { command }, content, isError: exit !== 0, details: { exitCode: exit } });
+
+test("a piped claim is adopted for an untracked delegate: its report lands on the claimed issue and no automatic parent is made", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Claimed by pipe");
+  await claim(ref);
+  await claimResult(a, `kata claim ${ref} --if-unowned | tail -1`);
+  await a.scout("pipe-scout", "The layout is flat.");
+  expect(await sessionParents("omp", a.id, true)).toEqual([]);
+  const reports = (await reportsOf(ref)).map(c => c.body);
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toContain("pipe-scout");
+  expect(reports[0]).toContain("The layout is flat.");
+});
+
+test("a claim whose command failed after Kata applied it is adopted too", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Claimed then timed out");
+  await claim(ref);
+  await claimResult(a, `kata claim ${ref}`, 7);
+  await a.scout("late-scout", "Two folders.");
+  expect(await sessionParents("omp", a.id, true)).toEqual([]);
+  expect((await reportsOf(ref)).map(c => c.body)).toHaveLength(1);
+});
+
+test("a claim Kata refused (exit 5, also for the same actor's other session) or whose piped output says so is never adopted", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Held by the other session"), missing = await ticketRef("Piped refusal");
+  await claim(ref); await claim(missing);
+  await claimResult(a, `kata claim ${ref} --if-unowned`, 5, "ERR claim already_claimed");
+  await claimResult(a, `kata claim ${missing} | tail -1`, 0, "ERR claim already_claimed");
+  await a.scout("refused-scout", "Nothing.");
+  const [parent] = await sessionParents("omp", a.id, true);
+  expect(parent).toBeDefined();
+  expect(await reportsOf(ref)).toEqual([]);
+  expect(await reportsOf(missing)).toEqual([]);
+});
+
+test("a text-only claim result that shows Kata's refusal is never adopted", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Refused in text");
+  await claim(ref);
+  await a.core.tools.result(a.ctx, { shell: { command: `kata claim ${ref} --if-unowned --agent` }, content: "ERR claim conflict: issue is already assigned to lead-actor\n", details: { exitCode: null } });
+  await a.scout("text-scout", "Nothing.");
+  const [parent] = await sessionParents("omp", a.id, true);
+  expect(parent).toBeDefined();
+  expect(await reportsOf(ref)).toEqual([]);
+});
+
+test("a claim of an issue another actor owns is not adopted: the delegate gets an automatic parent", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Owned by someone else");
+  await kata(["assign", ref, "other-actor", "--json"]);
+  await claimResult(a, `kata claim ${ref} | tail -1`);
+  await a.scout("other-scout", "Nothing to see.");
+  const [parent] = await sessionParents("omp", a.id, true);
+  expect(parent).toBeDefined();
+  expect(await reportsOf(ref)).toEqual([]);
+  expect((await reportsOf(parent.qualified_id)).map(c => c.body)).toHaveLength(1);
+  expect((await show(ref)).issue.owner).toBe("other-actor");
+});
+
+test("a piped claim is told once, with the ref, why and how to bind, and the todo result does not repeat it", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Told once");
+  await claim(ref);
+  await claimResult(a, `kata claim ${ref} | tail -1`);
+  const line = a.core.tools.unboundClaim(a.ctx);
+  expect(line).toContain(ref);
+  expect(line).toContain("todo init");
+  expect(line).toContain("kata claim");
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  await a.core.todo.apply(a.ctx, "init", { items: ["Some step"] });
+  const view = await a.view();
+  expect(view.text).not.toContain(`${ref} is not the plan parent`);
+});
+
+test("a bare claim that binds, and a failed one, tell the lead nothing", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Bound by claim"), failed = await ticketRef("Failed claim");
+  await claim(ref);
+  await claimResult(a, `kata claim ${ref}`);
+  await claimResult(a, `kata claim ${failed}`, 5);
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+});
+
+test("a piped claim of a bare id is told once, with the claim's own result, under the ref its quick pin resolves; another project's claim of the same id is still told", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Told before the pin");
+  await claim(ref);
+  const short = ref.split("#").pop()!;
+  // The projects list is read once per session: warmed here, the claim's pin is one `show`, so a loaded machine does not turn this into a timing test.
+  await a.core.child.pin(ref, a.ctx.cwd);
+  await claimResult(a, `kata claim ${short} | tail -1`);
+  expect(a.core.tools.unboundClaim(a.ctx)).toContain(ref);
+  await claimResult(a, "git status");
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  await claimResult(a, `kata claim other#${short} | tail -1`);
+  expect(a.core.tools.unboundClaim(a.ctx)).toContain(`other#${short}`);
+});
+
+test("a proven claim of a second issue after the plan has items names both, once, and moves no step", async () => {
+  const a = lead(); await a.view();
+  const first = await ticketRef("Plan parent"), second = await ticketRef("Second claim");
+  await claim(first); await claim(second);
+  await claimResult(a, `kata claim ${first}`);
+  await a.core.todo.apply(a.ctx, "init", { items: ["First step"] });
+  await claimResult(a, `kata claim ${first}`);
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+  await claimResult(a, `kata claim ${second}`);
+  const line = await a.core.tools.keptClaim(a.ctx)!;
+  expect(line).toContain(`claimed ${second}`);
+  expect(line).toContain(`under ${first}`);
+  expect(line).toContain("fresh session");
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+  await claimResult(a, `kata claim ${second}`);
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+  expect((await show(second)).children ?? []).toEqual([]);
+});
+
+test("a failed claim of a second issue gets no kept-parent line", async () => {
+  const a = lead(); await a.view();
+  const first = await ticketRef("Plan parent"), second = await ticketRef("Refused second claim");
+  await claim(first);
+  await claimResult(a, `kata claim ${first}`);
+  await a.core.todo.apply(a.ctx, "init", { items: ["First step"] });
+  await claimResult(a, `kata claim ${second}`, 5, "ERR claim already_claimed");
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+});
+
+test("a bare-id claim kept against the plan parent is told once under its qualified ref, so the same issue claimed qualified later is quiet", async () => {
+  const a = lead(); await a.view();
+  const first = await ticketRef("Plan parent"), second = await ticketRef("Bare second claim");
+  await claim(first); await claim(second);
+  await claimResult(a, `kata claim ${first}`);
+  await a.core.todo.apply(a.ctx, "init", { items: ["First step"] });
+  await claimResult(a, `kata claim ${second.split("#")[1]}`);
+  expect(await a.core.tools.keptClaim(a.ctx)).toContain(second);
+  await claimResult(a, `kata claim ${second}`);
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+});
+
+test("a claim made while KATA_REF fixes the parent is told once, naming KATA_REF", async () => {
+  const first = await ticketRef("Fixed parent"), second = await ticketRef("Claimed under KATA_REF");
+  process.env.KATA_REF = first;
+  const a = lead(); await a.view();
+  await claim(second);
+  await claimResult(a, `kata claim ${second}`);
+  const line = (await a.core.tools.keptClaim(a.ctx))!;
+  expect(line).toContain("KATA_REF");
+  expect(line).toContain(first);
+  expect(line).toContain(second);
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+});
+
+test("a kept claim of a bare id whose pin is still running is not told under the bare id: the qualified claim after it is told once", async () => {
+  const a = lead(); await a.view();
+  const first = await ticketRef("Plan parent"), second = await ticketRef("Slow pin");
+  await claim(first); await claim(second);
+  await claimResult(a, `kata claim ${first}`);
+  await a.core.todo.apply(a.ctx, "init", { items: ["First step"] });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  fault.holding = async args => { if (args[0] === "show") await gate; };
+  try {
+    await claimResult(a, `kata claim ${second.split("#")[1]}`);
+    expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+  } finally { fault.holding = undefined; release(); }
+  await claimResult(a, `kata claim ${second}`);
+  expect(await a.core.tools.keptClaim(a.ctx)).toContain(second);
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+});
+
+test("a bare claim of the plan parent's own short id makes no advice, before or after its pin", async () => {
+  const a = lead(); await a.view();
+  const first = await ticketRef("Plan parent");
+  await claim(first);
+  await claimResult(a, `kata claim ${first}`);
+  await a.core.todo.apply(a.ctx, "init", { items: ["First step"] });
+  await claimResult(a, `kata claim ${first.split("#")[1]}`);
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  await a.core.tools.idle(5000);
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  expect(await a.core.tools.keptClaim(a.ctx)).toBeUndefined();
+});
+
+test("a bare claim whose pin is still running is told by nothing under the bare id; once pinned it is told under the qualified ref", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Slow unbound pin");
+  await claim(ref);
+  const short = ref.split("#")[1];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  fault.holding = async args => { if (args[0] === "show") await gate; };
+  try {
+    await claimResult(a, `kata claim ${short} | tail -1`);
+    expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  } finally { fault.holding = undefined; release(); }
+  await a.core.tools.idle(5000);
+  await claimResult(a, "git status");
+  expect(a.core.tools.unboundClaim(a.ctx)).toContain(ref);
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+});
+
+test("a proven bare claim whose pin fails on a Kata outage is told as a lookup Kata could not answer, with the bind advice, not as a refusal", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Pin outage");
+  await claim(ref);
+  fault.refuse = args => args[0] === "show" ? daemonUnavailable() : undefined;
+  await claimResult(a, `kata claim ${ref.split("#")[1]}`);
+  fault.refuse = undefined;
+  const told = a.core.tools.unboundClaim(a.ctx)!;
+  expect(told).toContain("Kata could not be reached to look the issue up");
+  expect(told).toContain("Once Kata answers, bind it with");
+  expect(told).toContain("if new ");
+  expect(told).not.toContain("Nothing to do");
+  expect(told).not.toContain("tries again");
+  expect(told).not.toContain("could not adopt");
+  expect(told).not.toContain("only if it is yours");
+});
+
+test("a refusal by a spawn's adoption after an outage line is told too, once", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Outage then refusal");
+  await claim(ref);
+  fault.refuse = args => args[0] === "show" ? daemonUnavailable() : undefined;
+  await claimResult(a, `kata claim ${ref.split("#")[1]}`);
+  expect(a.core.tools.unboundClaim(a.ctx)).toContain("Kata could not be reached");
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+  let refused = false;
+  fault.refuse = (args) => { if (args[0] !== "show" || refused) return undefined; refused = true; return { code: 5, stdout: "", stderr: "error: issue is claimed by another session" }; };
+  await a.scout("after-outage-scout", "Nothing.");
+  fault.refuse = undefined;
+  const told = a.core.tools.unboundClaim(a.ctx)!;
+  expect(told).toContain(ref.split("#")[1]);
+  expect(told).toContain("could not adopt");
+  expect(a.core.tools.unboundClaim(a.ctx)).toBeUndefined();
+});
+
+test("bare claims of one short id from two folders keep two notes: the one that pins elsewhere does not replace the other", async () => {
+  const a = lead(); await a.view();
+  const ref = await ticketRef("Twin folders");
+  await claim(ref);
+  const short = ref.split("#")[1];
+  const folderB = mkdtempSync(path.join(os.tmpdir(), "twin-folder-"));
+  const projectB = `twinfolder${Date.now()}`;
+  await kata(["init", "--project", projectB, "--json"], folderB);
+  const mine = (await kata(["create", "Issue in B", "--project", projectB, "--json"], folderB)).issue;
+  const shown = await kata(["show", `${projectB}#${mine.short_id}`, "--json"], folderB);
+  fault.rewrite = (args, out) => args[0] === "show" && args[1] === short && args.includes(folderB) ? { code: 0, stdout: JSON.stringify(shown), stderr: "" } : out;
+  await claimResult(a, `kata claim ${short} | tail -1`);
+  await claimResult(a, `(cd ${folderB} && kata claim ${short} | tail -1)`);
+  await a.core.tools.idle(5000);
+  const told = [a.core.tools.unboundClaim(a.ctx), a.core.tools.unboundClaim(a.ctx)].filter(Boolean).join("\n");
+  expect(told).toContain(ref);
+  expect(told).toContain(`${projectB}#${mine.short_id}`);
+  rmSync(folderB, { recursive: true, force: true });
+});

@@ -1,0 +1,31 @@
+import { OWN_LIST_WORDING, type ToolWording } from "../core/wording";
+
+export const WORDING: ToolWording = {
+	...OWN_LIST_WORDING,
+	tool: "todowrite",
+	refresh: "Send the list with todowrite to refresh.",
+	plan: "Send the list with todowrite.",
+	planFirst: "Send the list with todowrite first.",
+	leftOut: "Send the list again with these items in it; to drop one, cancel it with a reason in a later call.",
+	retryTakeover: "send the list again with takeover: true",
+	takeOverFirst: "send the list with takeover: true",
+	list: "the todowrite list",
+	// A claim the agent runs in its shell does not reach the plugin here.
+	feedsClaims: false,
+	// todowrite takes `ref` and `workspace` only on a session's first call, so the way out of a shared ticket, or of a plan in another project, is a fresh session.
+	planUnder: ticket => `start a session whose first todowrite passes ref ${ticket}`,
+	planIn: folder => `start the next session in ${folder}, or pass workspace: "${folder}" on a session's first todowrite call`,
+	advice: {
+		dropFirst: "Cancel them with a reason in an earlier todowrite call first, or keep them in the list.",
+		appendFirst: "Keep them in the list; or add them with todowrite and then cancel them, in earlier calls.",
+		doneAgain: "Then send the list with todowrite again.",
+		mergedConfirmed: (_ref, url, name) => `Then send "${name}" completed with todowrite, with evidence pr:${url} and confirmed:c:<claim>.`,
+		unresolved: "Fix it by cancelling the item and adding one that names an open ticket of yours, or drop the ref to make it a plain plan item.",
+		reminderNext: "Continue, or update the plan with todowrite: completed with a message and evidence, a blocker when waiting, or cancelled with a reason.",
+		reminderStop: "If the user asked you to stop or pause, set a blocker on the remaining items and stop.",
+		tasks: "todowrite items",
+		nextCall: "todowrite call",
+	},
+	// The tool's own description carries the rules.
+	todoRules: () => "",
+};

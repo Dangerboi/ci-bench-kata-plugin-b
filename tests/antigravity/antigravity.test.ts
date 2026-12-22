@@ -1,0 +1,282 @@
+import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { antigravityHost, PROJECT, plugin, data, stop, writeTask, editTask, injected, firstTurn, shell, withBound } from "./antigravity-host";
+
+// The Antigravity hook against a real Kata: task.md mirrored into a plan and gated, what the lead is told about it, and the claims that pick its parent.
+
+const { cwd, kata, show, sessionParents, titles, ticketRef, conversation, close, childrenOf, planRef, written, planned } = antigravityHost();
+
+test("task.md lines become phases and native statuses", async () => {
+  const c = await planned("# Tasks\n\n- [ ] Count files\n- [/] Write summary\n## Docs\n- [ ] Ship\nplain text\n");
+  const items = await childrenOf(c.id);
+  expect(items.map(item => item.title).sort()).toEqual(["Count files", "Ship", "Write summary"]);
+  // `[/]` is the one in progress: claimed by the session; plain text is no item.
+  expect(items.filter(item => item.owner).map(item => item.title)).toEqual(["Write summary"]);
+});
+
+test("checklist phases can be reordered", async () => {
+  const content = "# Backend\n- [ ] Run tests\n# Frontend\n- [ ] Ship\n";
+  const c = await planned(content);
+  expect((await childrenOf(c.id)).map(item => item.title).sort()).toEqual(["Run tests", "Ship"]);
+  expect(await writeTask(c, "# Frontend\n- [ ] Ship\n# Backend\n- [ ] Run tests\n").pre()).toEqual({ decision: "ask" });
+});
+
+test("task.md rejects duplicate titles within or across headings", async () => {
+  const c = conversation();
+  await c.event("SessionStart");
+  const distinct = "# Backend\n- [ ] Run tests\n# Frontend\n- [ ] Ship\n";
+  expect(await writeTask(c, distinct).pre()).toEqual({ decision: "ask" });
+  const results = await Promise.all([
+    "# Backend\n- [ ] Run tests\n# Frontend\n- [ ] Run tests\n",
+    "# Backend\n- [ ] Run tests\n- [ ] Run tests\n",
+  ].map(content => writeTask(c, content).pre())) as { decision: string; reason: string }[];
+  expect(results.map(result => result.decision)).toEqual(["deny", "deny"]);
+  for (const result of results) expect(result.reason).toContain("Run tests");
+});
+
+test("a newer state record is not overwritten", async () => {
+  const c = conversation();
+  const record = '{ "version": 999, "future": [1, 2] }\n';
+  const file = path.join(data, `${c.id}.json`);
+  writeFileSync(file, record);
+  await expect(c.tool("run_command", { CommandLine: "echo hi" }).pre()).rejects.toThrow("newer plugin");
+  expect(readFileSync(file, "utf8")).toBe(record);
+});
+
+test("an edit_file the hook cannot apply to task.md is answered ask, and $ in a replacement stays literal", async () => {
+  const c = await planned("- [ ] Count files\n");
+  expect(await editTask(c, { Target: "- [ ] Not in the file", Replacement: "- [ ] Other" }).pre()).toEqual({ decision: "ask" });
+  expect(await editTask(c, { Path: path.join(cwd, "notes.txt"), Target: "a", Replacement: "b" }).pre()).toEqual({ decision: "ask" });
+  // `$&` expanded as a replacement pattern would repeat the matched item: a duplicate title, which is refused.
+  expect(await editTask(c, { Target: "- [ ] Count files", Replacement: "- [ ] Count files\n$&" }).pre()).toEqual({ decision: "ask" });
+});
+
+test("only the lead is given the plan rules: a subagent's task.md is not mirrored", async () => {
+  const lead = await planned("- [ ] Count files\n");
+  expect(injected(await firstTurn(lead))).toContain("is mirrored into Kata");
+  const child = conversation(lead.id);
+  await child.event("SessionStart");
+  expect(injected(await firstTurn(child))).not.toMatch(/mirrored|task\.md/);
+});
+
+test("Stop's reminder tells agy what it can do", () => withBound(async () => {
+  const c = await planned("- [ ] Count files\n");
+  const reminder = (await c.event("Stop", stop()) as any).reason as string;
+  expect(reminder).toContain("Count files");
+  expect(reminder).toContain("kata close <ref> --wontfix");
+  expect(reminder).toContain("task.md");
+}));
+
+test("the packaged hook runs under plain Node, and a failing hook lets the tool run", () => {
+  const run = (input: string) => spawnSync("node", ["./hook.mjs"], { cwd: plugin, input, encoding: "utf8", env: { ...process.env, PLUGIN_DATA: data } });
+  const started = run(JSON.stringify({ hookEventName: "SessionStart", conversationId: "node-smoke", rootConversationId: "node-smoke", cwd }));
+  expect(started.status).toBe(0);
+  expect(JSON.parse(started.stdout)).toEqual({});
+  // State that cannot be written (PLUGIN_DATA is a file) fails the hook: the tool call still runs.
+  const file = path.join(data, "not-a-folder");
+  writeFileSync(file, "");
+  const pre = { hookEventName: "PreToolUse", conversationId: "node-smoke", rootConversationId: "node-smoke", cwd, toolCall: { args: { CommandLine: "echo hi" }, id: "call_1", name: "run_command" } };
+  const broken = spawnSync("node", ["./hook.mjs"], { cwd: plugin, input: JSON.stringify(pre), encoding: "utf8", env: { ...process.env, PLUGIN_DATA: file } });
+  expect(broken.status).toBe(0);
+  expect(JSON.parse(broken.stdout)).toEqual({ decision: "ask" });
+  expect(JSON.parse(run("{\"hookEventName\": \"PreToolUse\", ").stdout)).toEqual({ decision: "ask" });
+});
+
+test("a tool the plugin has no objection to is answered ask, never a bare {}", async () => {
+  const c = conversation();
+  await c.event("SessionStart");
+  expect(await shell(c, "echo hi").pre()).toEqual({ decision: "ask" });
+  expect(await c.tool("write_file", { ArtifactMetadata: { RequestFeedback: false, Summary: "notes", UserFacing: false }, Content: "hello", Overwrite: true, Path: path.join(cwd, "notes.txt") }).pre()).toEqual({ decision: "ask" });
+});
+
+test("a task.md write creates its issues only once PostToolUse reports it, and [x] waits for a close with evidence", async () => {
+  const c = conversation();
+  await c.event("SessionStart");
+  const content = "# Tasks\n\n- [ ] Count files\n- [ ] Write summary\n";
+  const write = writeTask(c, content);
+  expect(await write.pre()).toEqual({ decision: "ask" });
+  // Nothing is created before agy reports the write.
+  expect(await sessionParents("antigravity", c.id)).toEqual([]);
+  writeFileSync(c.task, content);
+  expect(await write.post("Created file.")).toEqual({});
+  const statuses = async () => (await childrenOf(c.id)).map(child => [child.title, child.status]).sort();
+  expect(await statuses()).toEqual([["Count files", "open"], ["Write summary", "open"]]);
+  const ref = await planRef(c.id, "Count files");
+
+  const mark = { Replacement: "- [x] Count files", Target: "- [ ] Count files" };
+  const refused = await editTask(c, mark).pre() as { decision: string; reason: string };
+  expect(refused.decision).toBe("deny");
+  expect(refused.reason).toContain(ref);
+  expect(refused.reason).toContain("[x] again");
+
+  await close(ref);
+  await written(c, editTask(c, mark), content.replace("- [ ] Count files", "- [x] Count files"), "Made 1 replacement in task.md starting at line 3 (+1/-1 lines).");
+  expect(await statuses()).toEqual([["Count files", "closed"], ["Write summary", "open"]]);
+});
+
+test("a task.md the shell shortened or deleted is gated against the list last mirrored", async () => {
+  const c = await planned("- [ ] Keep me\n- [ ] Drop me\n");
+  const dropped = await planRef(c.id, "Drop me");
+  // run_command (`sed -i`, `rm`) changes the file with no task.md hook; the next write is still gated.
+  for (const change of ["unchanged", "shortened", "deleted"] as const) {
+    if (change === "deleted") rmSync(c.task);
+    else if (change === "shortened") writeFileSync(c.task, "- [ ] Keep me\n");
+    const proposed = change === "unchanged" ? "- [ ] Keep me\n" : "- [ ] Keep me\n- [ ] Another\n";
+    const refused = await writeTask(c, proposed).pre() as { decision: string; reason: string };
+    expect(refused.decision).toBe("deny");
+    expect(refused.reason).toContain("Drop me");
+    if (change === "unchanged") expect(refused.reason).toContain("kata close <ref> --wontfix");
+    expect((await show(dropped)).issue.status).toBe("open");
+  }
+});
+
+test("several edits in one edit_file call are read as agy sends them", async () => {
+  const c = await planned("- [ ] One\n- [ ] Two\n- [ ] Three\n");
+  const edits = { Edits: [{ Replacement: "- [x] One", Target: "- [ ] One" }, { Replacement: "- [x] Three", Target: "- [ ] Three" }] };
+  const refused = await editTask(c, edits).pre() as { decision: string; reason: string };
+  expect(refused.decision).toBe("deny");
+  expect(refused.reason).toContain("\"One\"");
+  expect(refused.reason).toContain("\"Three\"");
+  expect(refused.reason).not.toContain("\"Two\"");
+});
+
+test("the last item of an open reused ticket may be ticked: the ticket stays open", async () => {
+  const ref = await ticketRef("Reused ticket");
+  await planned(`- [ ] ${ref}: fix it\n`).then(async c => {
+    const titles = (await kata(["list", "--status", "all", "--json"])).issues.map((issue: any) => issue.title);
+    expect(titles.filter((title: string) => /fix it|Reused ticket/.test(title))).toEqual(["Reused ticket"]);
+    expect(await editTask(c, { Target: "- [ ]", Replacement: "- [x]" }).pre()).toEqual({ decision: "ask" });
+  });
+});
+
+test("an unresolved ticket notice survives until the next invocation", async () => {
+  const c = await planned(`- [ ] ${PROJECT}#abcd: missing ticket\n`);
+  expect(injected(await firstTurn(c))).toContain("missing ticket");
+  expect(await firstTurn(c, 1)).toEqual({});
+});
+
+test("a shell call gets the transcript pair on a close", async () => {
+  const c = conversation();
+  await c.event("SessionStart");
+  const routed = await shell(c, "kata close agytest#abcd --done").pre() as any;
+  expect(routed.decision).toBe("ask");
+  expect(routed.overwrite.CommandLine).toContain("KATA_TRANSCRIPT_AGENT");
+  expect(routed.overwrite.CommandLine).toContain(c.id);
+});
+
+test("a kata claim counts only when its result says it exited 0", async () => {
+  // agy leaves `error` empty when a command fails: only the exit line tells a refused claim from one that landed.
+  const claimThenPlan = async (code: number) => {
+    const ticket = await ticketRef(`Claimed with exit ${code}`);
+    // Both tickets are this actor's in Kata: only the exit line says which claim the session made.
+    await kata(["claim", ticket, "--json"]);
+    const c = conversation();
+    await c.event("SessionStart");
+    await shell(c, `kata claim ${ticket}`).post(`Command exited with code ${code}.\n\nCommand output:\n${code ? "kata: claim refused" : `OK claim ${ticket}`}\n`);
+    const content = `- [ ] Work after exit ${code}\n`;
+    await written(c, writeTask(c, content), content, "Created file.");
+    return titles(ticket);
+  };
+  // A refused claim (exit 4) adopts nothing: the plan gets a parent of its own.
+  expect(await claimThenPlan(4)).toEqual([]);
+  // A claim that exited 0 makes its ticket the plan's parent.
+  expect(await claimThenPlan(0)).toEqual(["Work after exit 0"]);
+});
+
+test("a commit message or repository file that names a plan ref is refused with a reason", async () => {
+  const c = await planned("- [ ] Guard refs\n");
+  const ref = await planRef(c.id, "Guard refs");
+  const commit = await shell(c, `git commit -m "fix ${ref}"`).pre() as any;
+  expect(commit.decision).toBe("deny");
+  expect(commit.reason).toContain(ref);
+  const file = await c.tool("write_file", { Content: `see ${ref}`, Overwrite: true, Path: path.join(cwd, "notes.txt") }).pre() as any;
+  expect(file.decision).toBe("deny");
+  expect(file.reason).toContain(ref);
+});
+
+test("the plan rules are injected once; a changed plan injects only the plan", async () => {
+  const c = await planned("- [ ] Count files\n");
+  expect(injected(await firstTurn(c))).toContain("is mirrored into Kata");
+  const two = "- [ ] Count files\n- [ ] Write summary\n";
+  await written(c, writeTask(c, two), two, "Created file.");
+  const second = injected(await firstTurn(c, 1));
+  expect(second).toContain("Write summary");
+  expect(second).not.toContain("is mirrored into Kata");
+});
+
+test("PreInvocation injects the plan once, as agy's injectSteps array", async () => {
+  const c = await planned("- [ ] Count files\n");
+  const first = await firstTurn(c) as any;
+  expect(Array.isArray(first.injectSteps)).toBe(true);
+  expect(injected(first)).toContain("Count files");
+  expect(injected(first)).toContain("task.md");
+  expect(await firstTurn(c, 1)).toEqual({});
+});
+
+test("Stop reminds the lead of open tasks a few times, and not while subagents still run", () => withBound(async () => {
+  const c = await planned("- [ ] Count files\n");
+  expect(await c.event("Stop", stop(false))).toEqual({});
+  const first = await c.event("Stop", stop()) as any;
+  expect(first.decision).toBe("continue");
+  expect(first.reason).toContain("Count files");
+  // A reminder waits for work done since the last one: a turn of text alone gets none.
+  expect(await c.event("Stop", stop())).toEqual({});
+  const answers = [first];
+  for (let i = 0; i < 4; i++) {
+    await c.tool("run_command", { CommandLine: "echo progress" }).post("Command exited with code 0.");
+    answers.push(await c.event("Stop", stop()));
+  }
+  const reminders = answers.filter((answer: any) => answer.decision === "continue");
+  expect(reminders).toHaveLength(3);
+  expect(answers.slice(3)).toEqual([{}, {}]);
+  expect((reminders[1] as any).reason).toContain("reminder 2/3");
+  expect((reminders[2] as any).reason).toContain("reminder 3/3");
+}));
+
+test("a tool call the PostToolUse hook is sent for is progress after a reminder, whichever tool it is", () => withBound(async () => {
+  const hooks = JSON.parse(readFileSync(path.join(plugin, "hooks.json"), "utf8"));
+  const sent = new RegExp(`^(?:${hooks.PostToolUse.PostToolUse[0].matcher})$`);
+  const c = await planned("- [ ] Count files\n");
+  expect(((await c.event("Stop", stop())) as any).decision).toBe("continue");
+  expect(sent.test("send_message")).toBe(true);
+  await c.tool("send_message", { Message: "hello" }).post("sent");
+  expect(((await c.event("Stop", stop())) as any).decision).toBe("continue");
+}));
+
+test("Stop respects the last assistant question and settles when the transcript is missing", () => withBound(async () => {
+  const c = await planned("- [ ] Count files\n");
+  expect((await c.event("Stop", stop()) as any).decision).toBe("continue");
+  writeFileSync(c.transcriptPath, [
+    { source: "MODEL", type: "PLANNER_RESPONSE", content: "Earlier answer." },
+    { source: "MODEL", type: "PLANNER_RESPONSE", content: "Which folder?" },
+    { source: "SYSTEM", type: "GENERIC", content: "Not the assistant." },
+  ].map(row => JSON.stringify(row)).join("\n"));
+  expect(await c.event("Stop", stop())).toEqual({});
+  rmSync(c.transcriptPath);
+  expect(await c.event("Stop", stop())).toEqual({});
+}));
+
+test("a second claim that the plan keeps its parent against is told with the claim's result, once", async () => {
+  const [first, second] = [await ticketRef("Plan parent"), await ticketRef("Second claim")];
+  await kata(["claim", first, "--json"]); await kata(["claim", second, "--json"]);
+  const c = conversation();
+  await c.event("SessionStart");
+  const claim = (ref: string, code = 0) => shell(c, `kata claim ${ref}`).post(`Command exited with code ${code}.\n\nCommand output:\n${code ? "ERR claim already_claimed" : `OK claim ${ref}`}\n`);
+  const next = async () => injected(await firstTurn(c, 1));
+  await claim(first);
+  const content = "- [ ] Step under first\n";
+  await written(c, writeTask(c, content), content, "Created file.");
+  await claim(first);
+  expect(await next()).not.toContain("still adds");
+  await claim(second);
+  const told = await next();
+  expect(told).toContain(second);
+  expect(told).toContain(first);
+  expect(told).toContain("fresh session");
+  await claim(second);
+  expect(await next()).not.toContain("still adds");
+  await claim(await ticketRef("Refused claim"), 4);
+  expect(await next()).not.toContain("still adds");
+});

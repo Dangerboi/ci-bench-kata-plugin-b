@@ -1,0 +1,343 @@
+import { createHash } from "node:crypto";
+import { readdir, readFile, rm } from "node:fs/promises";
+import path from "node:path";
+import type { KataCore } from "../core/core-api";
+import { LIMITS } from "../core/limits";
+import { dataRoot as dataRootOf, fileCore, fileStore, safeId, type FileState, type FileStore, type Lock } from "../core/file-session";
+import type { HostContext, SavedEntry } from "../core/host-types";
+import type { NativePhase } from "../core/native-mirror";
+import type { Ledger } from "../core/session-ledger";
+import { ID_CHAR } from "../core/refs";
+import { hostSettings } from "../core/settings";
+import type { Supplier } from "../core/agent-hook";
+import { WORDING } from "./host-wording";
+import { mcpVerb } from "../core/mcp";
+
+export type CodexState = FileState & {
+  plans: NativePhase[];
+  // The MCP servers (tool-name prefixes) whose `kata_create` and `kata_comment` answered like Kata's, and those that answered like another server's.
+  mcp?: { kata: string[]; foreign: string[]; noExtended?: Record<string, number>; version?: string };
+  notices?: { updatePlan?: boolean };
+  // With KATA_CODEX_CONTRACT on: who supplies the contract and the session attention of `KATA_REF`, as the lead's last SessionStart decided from Kata's hook status.
+  supply?: { contract: Supplier; attention: Supplier };
+  // Each subagent's turns the hook took: `start` is the latest turn started, `starts` and `stops` the last few turn_ids of its SubagentStart and SubagentStop, so a replay of a turn changes nothing and an older turn is never taken for a new one.
+  turns?: Record<string, { start?: string; starts?: string[]; stops?: string[] }>;
+  // The spilled stops this session already took in (file names), kept until their files are gone: a hook cut off between the save and the file's removal must not post one twice.
+  spilled?: string[];
+};
+
+export type CodexEvent = Record<string, any> & { session_id?: string; cwd?: string; hook_event_name?: string; tool_name?: string; tool_input?: any; tool_response?: any };
+
+// Codex's `task_name` takes lowercase letters, digits and underscores only, so the lead writes a plan item's ref
+// `<project>#<short_id>` as `<project>_<short_id>` with every other character as `_`. Its last segment, when it is a
+// Kata short id, is added as `#<short_id>` for shared matching after the hook verifies the complete encoded ref.
+const itemShaped = (taskName: string) => new RegExp(`_(${ID_CHAR}{4,26})$`).exec(taskName)?.[1];
+// Whether a task_name could name a plan item (it ends in a Kata short id), which is all a spawn can reserve when untracked spawns are off.
+export const mayNameItem = (taskName: string): boolean => !!itemShaped(taskName);
+export function codexSpawnText(taskName: string): string {
+  const id = itemShaped(taskName);
+  return id ? `${taskName} #${id}` : taskName;
+}
+
+// Codex's settings are variables only, read live.
+export const settings = hostSettings("codex", { variable: name => process.env[name] });
+
+// How long a hook may run: Codex's own timeout is 10 s (3 s for SessionEnd), so a hook plans for less and saves its state before that.
+const STARTED = Date.now() - performance.now();
+// `KATA_CODEX_HOOK_BUDGET_MS` shortens it (never lengthens it), for a run that needs to see a hook reach its deadline without waiting out Codex's real one.
+const budgetCap = (): number => { const cap = Number(process.env.KATA_CODEX_HOOK_BUDGET_MS); return Number.isFinite(cap) && cap > 0 ? cap : Infinity; };
+const hookBudgetMs = (name: string) => Math.min(budgetCap(), name === "SessionEnd" ? LIMITS.fileHookCodexEndMs : LIMITS.fileHookCodexMs);
+export const elapsedMs = (): number => Math.round(Date.now() - STARTED);
+// The step the hook is in, named for the deny a guarded tool gets when the hook cannot finish: the answer names where it stopped, never what it was working on.
+export const progress: { stage: string; lockFrom: number; reserved: boolean } = { stage: "lock", lockFrom: STARTED, reserved: false };
+export const inStage = (stage: string): void => { progress.stage = stage; };
+export const hookLeft = (name: string, reserve = 0): number => Math.max(0, STARTED + hookBudgetMs(name) - reserve - Date.now());
+// Aborts a little before the hook's budget ends, for the core's waits that take a signal.
+export const hookSignal = (name: string): AbortSignal => AbortSignal.timeout(hookLeft(name, 1_200));
+// What the hook has to say on stderr (Codex shows it); the hook prints it with its answer and exits.
+export const notes: string[] = [];
+// What the one deadline timer of the hook may do before it prints: save the state and give up the lock, each in a moment, whatever the work is stuck on.
+export const atDeadline: { stop?: () => void; save?: () => Promise<void>; release?: () => Promise<void>; freeze?: () => void } = {};
+// How long a spawn's reservation waits for its child's start before it counts as a spawn Codex rejected. Codex starts a child right after its spawn's result, before the lead's turn ends,
+// so a call still waiting after a minute was rejected and would hold its item; a younger one belongs to a child whose SubagentStart is waiting for the state lock.
+const CALL_KEEP_MS = 60_000;
+
+// Whether this PostToolUse is the lead's Kata claim or close, whose adoption the core finishes in the background: such a hook waits for it before it saves.
+export function bindsOrCloses(event: CodexEvent): boolean {
+  if (event.hook_event_name !== "PostToolUse" || (typeof event.agent_id === "string" && event.agent_id)) return false;
+  const tool = String(event.tool_name || ""), verb = mcpVerb(tool);
+  if (verb) return verb === "claim" || verb === "close";
+  const command = event.tool_input?.command;
+  return tool === "Bash" && typeof command === "string" && /\bkata\b/.test(command) && /\b(claim|close)\b/.test(command);
+}
+
+// The tools whose PreToolUse the hook refuses when it cannot run, and the Kata MCP writes a delegate's hook must put under its teammate: run.sh's Bun-missing fallback
+// spells both out in shell, and a test holds the two together.
+export const GUARDED_TOOLS = ["Bash", "apply_patch", "update_plan"] as const;
+export const MCP_WRITES = ["create", "comment", "notify", "close", "claim", "edit", "edit_comment", "move", "set_deadline", "set_label", "set_metadata", "set_schedule", "delete", "reopen", "restore", "assign", "unassign"] as const;
+// What Codex 0.174.0 answers an accepted update_plan with; the mirror runs only on it.
+export const PLAN_UPDATED = "Plan updated";
+
+// Whether a spawn whose task_name names no plan item gets an item of its own (`KATA_CODEX_DELEGATES=off`, `0`, `false` or `no` leaves it untracked).
+export const trackFreeSpawns = (): boolean => settings.on("delegates");
+
+export const SPAWN_PHASE = "Codex subagents";
+
+export const assistantMessage = (text: string): { role: "assistant"; content: string }[] => text.trim() ? [{ role: "assistant", content: text }] : [];
+
+// What the lead's hooks said to the user in this process: the core's warnings not yet delivered.
+export const outgoing: { warnings: string[] } = { warnings: [] };
+
+// Where the state lives: sessions in a folder of their own, the last hook beside it. Read live: PLUGIN_DATA is Codex's.
+export const dataRoot = (): string => dataRootOf("kata-codex");
+export const sessionStore = (root = dataRoot()): FileStore => fileStore(path.join(root, "session"));
+
+// Every hook leaves its event and time here, so status can tell hooks that never ran from hooks that did.
+export async function recordHook(event: string): Promise<void> {
+  try { await fileStore(dataRoot()).write("last-hook.json", JSON.stringify({ event, at: Date.now() })); }
+  catch { /* status only: a hook never fails for it */ }
+}
+
+export async function lastHook(root = dataRoot()): Promise<{ event: string; at: number } | undefined> {
+  try {
+    const value = JSON.parse(await fileStore(root).read("last-hook.json") ?? "");
+    return typeof value?.event === "string" && typeof value?.at === "number" ? value : undefined;
+  } catch { return undefined; }
+}
+
+// A SubagentStop that could not get the lock writes its report here, lock-free, so a later hook of the session can post it: `<session>.missed/<agent>-<turn or digest>.json`.
+// Only a hook that guards nothing takes it in (see `takesSpill`). The same stop twice is one file.
+// `at`, `attempts`: when it was first kept and how many times taking it in failed (see `MISSED_TRIES`).
+export type MissedStop = { agent: string; rollout?: string; turn?: string; text: string; at?: number; attempts?: number };
+const MISSED_TRIES = 5, MISSED_MS = 24 * 3_600_000;
+const missedDir = (session: string) => path.join(sessionStore().dir, `${safeId(session)}.missed`);
+// The one counting rule: a try that failed adds one, a wait for the plan parent adds none, and the first-kept time never moves.
+export const tried = (prior: Pick<MissedStop, "at" | "attempts">, outcome?: "waiting" | "failed"): { at: number; attempts: number } => ({ at: prior.at ?? Date.now(), attempts: (prior.attempts ?? 0) + (outcome === "failed" ? 1 : 0) });
+// A stop kept again keeps what its file already holds (when it was first kept, its tries) and adds `outcome`'s.
+export async function spillStop(session: string, stop: MissedStop, outcome?: "waiting" | "failed"): Promise<void> {
+  const key = stop.turn ? safeId(stop.turn) : createHash("sha1").update(stop.text).digest("hex").slice(0, 12);
+  const name = path.join(`${safeId(session)}.missed`, `${safeId(stop.agent)}-${key}.json`);
+  let prior: MissedStop = stop;
+  try { const kept = JSON.parse(await readFile(path.join(sessionStore().dir, name), "utf8")); if (kept && typeof kept === "object") prior = { ...stop, ...Number.isFinite(kept.at) ? { at: kept.at } : {}, ...Number.isInteger(kept.attempts) ? { attempts: kept.attempts } : {} }; } catch { /* no file yet */ }
+  await sessionStore().write(name, JSON.stringify({ ...stop, ...tried(prior, outcome) }));
+}
+// The spilled stops, oldest name first. Only finished `.json` files count: a `.tmp` is a write in progress.
+async function missedStops(session: string): Promise<{ stop: MissedStop; file: string }[]> {
+  const dir = missedDir(session), out: { stop: MissedStop; file: string }[] = [];
+  for (const name of (await readdir(dir).catch(() => [] as string[])).filter(name => name.endsWith(".json")).sort()) {
+    const file = path.join(dir, name);
+    try {
+      const stop = JSON.parse(await readFile(file, "utf8"));
+      if (typeof stop?.agent === "string" && stop.agent && typeof stop.text === "string") out.push({ stop: { agent: stop.agent, text: stop.text, ...typeof stop.rollout === "string" ? { rollout: stop.rollout } : {}, ...typeof stop.turn === "string" && stop.turn ? { turn: stop.turn } : {}, ...Number.isFinite(stop.at) ? { at: stop.at } : {}, ...Number.isInteger(stop.attempts) ? { attempts: stop.attempts } : {} }, file });
+      else await rm(file, { force: true });
+    } catch { await rm(file, { force: true }).catch(() => undefined); }
+  }
+  return out;
+}
+
+// Whether this hook may take spilled stops in: one that guards nothing, so the other child's settlement never costs a guarded tool its answer. The lead's prompt, stop and session start, and a child's
+// start, stop or unguarded event; never a guarded tool's PreToolUse, a fast PostToolUse or SessionEnd.
+function takesSpill(name: string, tool: string, agent: string | undefined, fast: boolean): boolean {
+  if (fast || name === "SessionEnd") return false;
+  if (!agent) return ["UserPromptSubmit", "Stop", "SessionStart"].includes(name);
+  return !(name === "PreToolUse" && ((GUARDED_TOOLS as readonly string[]).includes(tool) || (MCP_WRITES as readonly string[]).includes(mcpVerb(tool) ?? "")));
+}
+
+// What the hook does for a child it holds no record of, because its SubagentStart never ran (the lock wait ran out): hook.ts sets it. `rollout` is the child's own rollout file.
+export type RecoverChild = (root: KataCore, lead: () => HostContext, agentId: string, rollout: string | undefined) => Promise<void>;
+// The text a child's spawn would have given it, from its rollout; undefined when the rollout does not prove the binding.
+export type RecoverText = (root: KataCore, lead: () => HostContext, agentId: string, rollout: string | undefined) => Promise<string | undefined>;
+export const recovery: { child?: RecoverChild; text?: RecoverText } = {};
+
+const fresh = (): CodexState => ({ entries: [], plans: [], delegates: [] });
+
+// The one place a child's stop is applied, for the stop's own hook and for a spilled one: `turn` is the stop's `turn_id`, `rollout` the child's own rollout.
+// A stop whose turn was taken in already changes nothing. One for a record that finished starts that record over as its next turn's start would (that start was missed); one for a run that is going on
+// under a different turn is the earlier turn's report, kept to be posted ahead of that run's own, and the run is not ended by it; any other ends the run.
+// Far more turns than an agent has in flight at once: a turn evicted from the list could be taken for a new one.
+const TURNS_KEPT = 32;
+// Notes a turn of an agent as started or stopped. A turn seen before moves nothing; `start` only ever moves to a turn not seen before.
+export function noteTurn(state: CodexState, who: string, kind: "start" | "stop", at: string | undefined): void {
+  if (!at) return;
+  const turns = (state.turns ??= {})[who] ??= {}, list = kind === "start" ? (turns.starts ??= []) : (turns.stops ??= []);
+  if (list.includes(at)) return;
+  list.push(at);
+  if (list.length > TURNS_KEPT) list.shift();
+  if (kind === "start") turns.start = at;
+}
+// `waiting`: the report has no plan parent to go on yet; `failed`: its post failed. Either leaves the turn unapplied, for the stop to be kept and tried again.
+export type StopResult = "applied" | "waiting" | "failed";
+export type ApplyStop = (agent: string, turn: string | undefined, report: string, rollout: string | undefined) => Promise<StopResult>;
+
+export async function withCore<T>(event: CodexEvent, fn: (core: KataCore, ctx: HostContext, state: CodexState, save: (entries?: SavedEntry[]) => Promise<void>, root: KataCore, stopped: ApplyStop, end: (entries?: SavedEntry[]) => Promise<void>) => Promise<T>, before?: (state: CodexState, ledger: Ledger, root: KataCore) => void): Promise<T> {
+  const name = String(event.hook_event_name || "");
+  const id = String(event.session_id || "unknown");
+  const store = sessionStore();
+  // Wait for the lock as long as the hook can spare: a fan-out of spawns queues behind one another, each holding it for a core call or two.
+  progress.lockFrom = Date.now();
+  const lock: Lock = await store.acquire(id, hookLeft(name, name === "SessionEnd" ? 1_000 : 1_500));
+  // From here the deadline timer can give the lock up, whatever the hook is stuck on.
+  atDeadline.release = () => lock.abandon();
+  atDeadline.freeze = () => lock.freeze();
+  try {
+    inStage("load");
+    const loaded = await store.load<CodexState>(id);
+    if (loaded.moved) notes.push(`kata-codex: the saved state of session ${id} could not be read; it was moved to ${loaded.moved} and the session starts again.\n`);
+    const state: CodexState = { ...fresh(), ...loaded.value };
+    const cwd = event.cwd || process.cwd();
+    const agent = typeof event.agent_id === "string" ? event.agent_id : undefined;
+    const file = fileCore({
+      state,
+      save: async entries => { state.entries = entries; await lock.save(() => captured()); },
+      settings,
+      options: { closeParent: "shutdown", mirror: true, wording: WORDING, delegateHost: { observes: true } },
+      pendingKeepMs: CALL_KEEP_MS,
+    });
+    const { root } = file;
+    atDeadline.stop = () => root.todo.recovery.freeze();
+    // The servers the session has learned are the state's (each hook is a process of its own): the core takes them back here and they are saved with the rest.
+    for (const prefix of state.mcp?.kata ?? []) root.mcp.known.kata.add(prefix);
+    for (const prefix of state.mcp?.foreign ?? []) root.mcp.known.foreign.add(prefix);
+    for (const [prefix, at] of Object.entries(state.mcp?.noExtended ?? {})) root.mcp.known.noExtended.set(prefix, at);
+    // The Kata version the probe last reported goes with them: a hook that never ran Kata still knows whether the release takes a teammate on every write.
+    root.mcp.remember(state.mcp?.version);
+    const captured = (entries?: SavedEntry[]) => { const version = root.mcp.version(); state.mcp = { kata: [...root.mcp.known.kata], foreign: [...root.mcp.known.foreign], noExtended: Object.fromEntries(root.mcp.known.noExtended), ...(version === undefined ? {} : { version }) }; return file.capture(entries); };
+    // What the hook decides without Kata is set before anything slow, so a hook that runs out of time still saves it.
+    before?.(state, root.session.ledger, root);
+    const ctx = file.contextOf({ cwd, id: agent ?? id, ...(agent ? { delegate: agent } : {}) });
+    const core = agent ? root.delegate(agent) : root;
+    // A result that needs no session start answers at once; the lead's claim or close does not: the core adopts it in the background, and the hook waits for that.
+    const tool = String(event.tool_name || "");
+    const fast = name === "PostToolUse" && (tool === "Bash" || tool === "apply_patch" || !!mcpVerb(tool)) && !bindsOrCloses(event);
+    // The saves the hook's work makes midway (its `save`) leave the Kata client running: the bind and drain after the work still write. The saves that end the hook go through `end`, which freezes the Kata client and then saves.
+    const persist = (entries?: SavedEntry[]) => lock.save(() => captured(entries));
+    const end = (entries?: SavedEntry[]) => { root.todo.recovery.freeze(); return persist(entries); };
+    atDeadline.save = persist;
+    // A child's start is decided against the lead's plan, so its SubagentStart enters the lead's session first. So does the recovery of a child whose start was missed (a child event with no record, or one
+    // that starts a turn its record has not seen), and the posting of stops that could not get the lock.
+    const leadCtx = () => file.contextOf({ cwd, id });
+    const quiet = name === "SessionEnd";
+    const turn = typeof event.turn_id === "string" && event.turn_id ? event.turn_id : undefined;
+    const known = agent ? root.delegates.agent(agent) : undefined;
+    const unknown = !!agent && name !== "SubagentStart" && !quiet && !known;
+    // A stop is applied by `stopped`, which decides its turn; every other child event is decided here.
+    const seen = agent ? state.turns?.[agent] : undefined;
+    // A finished child's next turn whose start was missed: its record is resumed before the event is handled, as its SubagentStart would. A replay of a stop already taken in is not a new turn.
+    const again = !!agent && !!known?.finished && name !== "SubagentStart" && !quiet && !!turn && !!seen?.starts?.length && !seen.starts.includes(turn) && !(name === "SubagentStop" && seen.stops?.includes(turn));
+    const taking = takesSpill(name, tool, agent, fast);
+    const spilled = taking ? await missedStops(id) : [];
+    // A name whose file is gone is forgotten; one whose file is still there was taken in by a hook that did not get to remove it, and is only removed.
+    if (taking && state.spilled) { state.spilled = state.spilled.filter(file => spilled.some(spill => path.basename(spill.file) === file)); if (!state.spilled.length) delete state.spilled; }
+    const pending = spilled.filter(({ stop, file }) => !state.spilled?.includes(path.basename(file)) && !(stop.turn && state.turns?.[stop.agent]?.stops?.includes(stop.turn)));
+    inStage("session start");
+    if (agent && (name === "SubagentStart" || unknown || again || pending.length)) await root.session.start(leadCtx(), { wait: LIMITS.fileStartWaitCodexMs }).catch(file.debug);
+    const markStart = (who: string, at: string | undefined) => noteTurn(state, who, "start", at);
+    // A finished record that can resume goes on with what it holds; one with nothing to resume starts over, on the text its spawn gave, read again from its rollout.
+    const resume = async (who: string, rollout: string | undefined) => {
+      const text = root.delegates.agent(who)?.resumable ? "" : await recovery.text?.(root, leadCtx, who, rollout) ?? "";
+      await root.delegates.start({ id: who, sessionId: who, leadSessionId: id, text, itemPhase: SPAWN_PHASE, untracked: false });
+    };
+    const rolloutOf = (): string | undefined => String(name === "SubagentStop" ? event.agent_transcript_path ?? "" : event.transcript_path ?? "") || undefined;
+    // A child whose start ran out of time before its item was decided: the text its spawn gave is read again from its rollout, and the item is decided now.
+    const decideAgain = async (who: string, rollout: string | undefined) => {
+      const view = root.delegates.agent(who);
+      if (!view || view.binding || view.ref || !view.offersTodo || view.ended) return;
+      inStage("bind");
+      const text = await recovery.text?.(root, leadCtx, who, rollout);
+      if (text) await root.delegates.start({ id: who, sessionId: who, leadSessionId: id, text, itemPhase: SPAWN_PHASE, untracked: false });
+    };
+    const stopped: ApplyStop = async (who, at, text, rollout) => {
+      if (at && state.turns?.[who]?.stops?.includes(at)) return "applied";
+      if (!root.delegates.agent(who)) { await recovery.child?.(root, leadCtx, who, rollout); markStart(who, at); }
+      const turns = state.turns?.[who];
+      const view = root.delegates.agent(who), began = turns?.start;
+      // A turn whose start was taken, other than the latest: it ended after a later turn began. A turn whose start was never seen, other than the latest, is a later one whose start was missed.
+      const older = !!at && !!turns?.starts?.includes(at) && at !== began;
+      const next = !!at && !!began && at !== began && !older;
+      if (older) {
+        // Its report is that run's own: posted at once if the record finished (a failed post leaves the stop unapplied, for its spill to retry), else kept to go ahead of the run that is going on. Nothing resumes or ends.
+        if (view?.finished) {
+          // A record with no item posts on the lead's plan parent, which the lead's bind finds.
+          if (!view.binding && !view.reported) { inStage("session start"); await root.session.start(leadCtx(), { wait: LIMITS.fileStartWaitCodexMs }).catch(file.debug); inStage("bind"); }
+          let posted = false;
+          try { posted = await root.delegates.lateReport(who, text); }
+          catch (error) { file.debug(error); return "failed"; }
+          if (!posted) return "waiting";
+        }
+        else root.delegates.holdReport(who, text);
+      } else {
+        if (view?.finished && next) { await resume(who, rollout); markStart(who, at); }
+        else await decideAgain(who, rollout);
+        if (next && view && !view.finished) root.delegates.holdReport(who, text);
+        else {
+          bindsAfter ||= root.delegates.reportsOnParent(who, text);
+          await root.delegates.exit(who, { outcome: "ended", report: text });
+        }
+      }
+      noteTurn(state, who, "stop", at);
+      return "applied";
+    };
+    if (name === "SubagentStop") { /* applied below, by `stopped` */ }
+    else if (unknown) { inStage("bind"); await recovery.child?.(root, leadCtx, agent!, rolloutOf()); markStart(agent!, turn); }
+    else if (again) { inStage("bind"); await resume(agent!, rolloutOf()); markStart(agent!, turn); }
+    else if (agent && name !== "SubagentStart" && !quiet) await decideAgain(agent, rolloutOf());
+    // The stop of an untracked child whose report needs the lead's plan parent records its exit first, as a stop that finds no parent does (the report waits), and then starts the lead's bind: the bind's drain posts the report once the plan is read. A bind that fails or runs out of the wait leaves the report waiting for the lead's next event.
+    let bindsAfter = false;
+    inStage("session start");
+    await core.session.start(ctx, { wait: name === "SessionEnd" || fast ? 0 : LIMITS.fileStartWaitCodexMs }).catch(file.debug);
+    inStage("inbox");
+    if (!fast && name !== "SessionEnd") await root.session.inboxReady();
+    // A child that ran a tool after a start that stopped at its deadline is assigned now, as the other hosts do at a child's next event.
+    if (agent && !quiet && name !== "SubagentStart" && name !== "SubagentStop" && root.delegates.agent(agent)) await root.delegates.retryAssignment(agent, { wake: false }).catch(file.debug);
+    // The reports of stops that could not get the lock are applied now, each by `stopped`; its name is marked taken in the saved state once it was applied, and its file goes once this hook has saved.
+    inStage("bind");
+    // A stop that cannot be applied yet (its report has nowhere to go, or its post failed) keeps its file and is tried again by the next hook that takes spills; it never fails this hook.
+    // A try that failed counts; one that only waits for the plan parent does not. A stop kept for 5 failed tries or 24 hours is dropped, by a hook of the lead, which says so.
+    const retry = new Set<string>();
+    for (const { stop, file: spill } of pending) {
+      const outcome = await stopped(stop.agent, stop.turn, stop.text, stop.rollout).catch((error): StopResult => { file.debug(error); return "failed"; });
+      if (outcome !== "applied") {
+        const { at: first, attempts: tries } = tried(stop, outcome);
+        if (!agent && (tries >= MISSED_TRIES || Date.now() - first >= MISSED_MS)) {
+          const who = root.delegates.agent(stop.agent)?.name ?? stop.agent;
+          const message = `kata-codex: dropped the kept report of subagent ${who} after ${tries >= MISSED_TRIES ? `${tries} failed tries` : "24 hours"}; it was never posted.`;
+          notes.push(`${message}\n`);
+          outgoing.warnings.push(message);
+        } else {
+          retry.add(spill);
+          if (outcome === "failed" || stop.at === undefined) await spillStop(id, stop, outcome).catch(file.debug);
+        }
+        continue;
+      }
+      // Marked taken in only once the stop was applied: a hook cut off while it waits leaves the file to be read again.
+      (state.spilled ??= []).push(path.basename(spill));
+    }
+    inStage("hook");
+    const result = await fn(core, ctx, state, persist, root, stopped, end);
+    if (bindsAfter) {
+      inStage("bind");
+      await root.session.start(leadCtx(), { wait: LIMITS.fileStartWaitCodexMs }).catch(file.debug);
+      // The bind usually needs longer than that wait: the hook waits for it, and the drain it ends with, within its own deadline.
+      await root.tools.idle(hookLeft(name, 2_500)).catch(file.debug);
+    }
+    if (!agent && name !== "SessionEnd") {
+      const owed = file.owed.due();
+      owed.mark();
+      outgoing.warnings.push(...owed.messages);
+    }
+    inStage("save");
+    // The hook ends with this save: the Kata client starts no write from here (a plan step, a post, a status), so none lands in Kata without being in what is saved.
+    await end();
+    // An update whose last pass took every step is saved now with the entries it landed in: the record of it has nothing left to guard.
+    if (!agent && root.todo.recovery.settle()) await persist();
+    for (const { file: spill } of spilled) if (!retry.has(spill)) await rm(spill, { force: true }).catch(() => undefined);
+    await file.log.settled();
+    file.log.freeze();
+    return result;
+  } finally {
+    // However the hook's work ended (an error included), a replay it left running starts no further plan step once the lock is given up.
+    atDeadline.stop?.();
+    // The lock is given up through the write queue, after every write that is waiting in it.
+    await lock.release();
+  }
+}

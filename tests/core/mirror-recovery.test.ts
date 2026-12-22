@@ -1,0 +1,202 @@
+import { expect, test } from "bun:test";
+import { realKata, unique } from "../support/kata-fixture";
+import { daemonUnavailable, internalFailure } from "../support/kata-errors";
+import type { NativePhase } from "../../core/native-mirror";
+import { ompCore } from "../support/core-host";
+
+const PROJECT = "delegates-test";
+const { binary, cwd, run, kata, text } = realKata({ prefix: "mirrec", author: "v2-builder", project: PROJECT, adopt: true });
+
+type Exec = Parameters<typeof ompCore>[0]["exec"];
+function session(wrap: (real: Exec) => Exec = real => real) {
+  const id = `mirrec-${unique()}`, entries: any[] = [];
+  const real: Exec = async (_file, args, opts) => run(args, opts.cwd, opts.timeout, undefined, opts.input);
+  const core = ompCore({ entries, executable: binary, exec: wrap(real) });
+  return { core, ctx: { cwd, sessionManager: { getSessionId: () => id, getBranch: () => entries } } };
+}
+const list = (statuses: Record<string, NativePhase["tasks"][number]["status"]>): NativePhase[] => [{ name: "Tasks", tasks: Object.entries(statuses).map(([content, status]) => ({ content, status })) }];
+const title = (name: string) => `${name} ${unique()}`;
+const issueOf = async (name: string) => (await kata(["list", "--all", "--status", "all", "--json"])).issues.find((issue: any) => issue.title === name);
+
+test("a step the list moves from completed back to pending reopens its closed issue, with a record of the update kept", async () => {
+  const { core, ctx } = session();
+  const a = title("Parse");
+  await core.todo.mirror(ctx, list({ [a]: "pending" }));
+  const task = await issueOf(a);
+  await text(["claim", `${PROJECT}#${task.short_id}`]);
+  await text(["close", `${PROJECT}#${task.short_id}`, "--done", "--message", "Closed by the test to show a list may still reopen what it finished.", "--test", "true"]);
+  for (const status of ["completed", "pending"] as const) {
+    core.todo.recovery.begin(list({ [a]: status }));
+    await core.todo.mirror(ctx, list({ [a]: status }));
+  }
+  expect((await issueOf(a)).status).toBe("open");
+});
+
+test("a replay that left steps without an issue says which, five titles and the rest counted, once", async () => {
+  const names = Array.from({ length: 8 }, (_, at) => title(`Step ${at}`));
+  // Kata refuses every create while the daemon answers: the session is not down, and the steps stay without issues.
+  const { core, ctx } = session(real => async (file, args, opts) => args[0] === "create" ? internalFailure("boom") : real(file, args, opts));
+  core.todo.recovery.begin(list(Object.fromEntries(names.map(name => [name, "pending" as const]))));
+  const first = await core.todo.recovery.recover(ctx, 5000);
+  for (const name of names.slice(0, 5)) expect(first.line).toContain(`"${name}"`);
+  expect(first.line).toContain("and 3 more");
+  expect(first.line).not.toContain(names[5]!);
+  first.mark();
+  expect((await core.todo.recovery.recover(ctx, 5000)).line).toBeUndefined();
+});
+
+test("a replay while Kata is out of reach says nothing of the steps left out", async () => {
+  const { core, ctx } = session(() => async () => daemonUnavailable());
+  core.todo.recovery.begin(list({ [title("Parse")]: "pending" }));
+  expect((await core.todo.recovery.recover(ctx, 2000)).line).toBeUndefined();
+  expect(core.todo.recovery.saved()).toBeDefined();
+});
+
+const closeTask = async (name: string) => {
+  const task = await issueOf(name);
+  await text(["claim", `${PROJECT}#${task.short_id}`]);
+  await text(["close", `${PROJECT}#${task.short_id}`, "--done", "--message", "Closed by the test to show what a list does with a finished step.", "--test", "true"]);
+};
+const mirrored = async (core: ReturnType<typeof session>["core"], ctx: ReturnType<typeof session>["ctx"], statuses: Record<string, NativePhase["tasks"][number]["status"]>) => {
+  core.todo.recovery.begin(list(statuses));
+  await core.todo.mirror(ctx, list(statuses));
+};
+
+test("a step that left the list has no landed entry afterwards, so the record never speaks for it", async () => {
+  const { core, ctx } = session();
+  const [a, b] = [title("Parse"), title("Docs")];
+  await mirrored(core, ctx, { [a]: "pending", [b]: "pending" });
+  expect(Object.keys(core.todo.recovery.saved()!.landed).sort()).toEqual([a, b].sort());
+  await closeTask(a);
+  await mirrored(core, ctx, { [b]: "pending" });
+  expect(Object.keys(core.todo.recovery.saved()!.landed)).toEqual([b]);
+  expect(Object.keys(core.todo.recovery.saved()!.tried)).toEqual([b]);
+});
+
+test("a step a later pass handled stands as that pass left it, so an older landed status never overrides it", async () => {
+  const [a, b] = [title("Parse"), title("Docs")];
+  const refuseB = (real: Exec): Exec => async (file, args, opts) => args[0] === "create" && args.includes(b) ? daemonUnavailable() : real(file, args, opts);
+  const { core, ctx } = session(refuseB);
+  await mirrored(core, ctx, { [a]: "pending" });
+  await closeTask(a);
+  // B cannot be made, so the record survives this pass; A's completed is what the pass left.
+  await mirrored(core, ctx, { [a]: "completed", [b]: "pending" });
+  expect(core.todo.recovery.saved()!.landed[a]).toBe("completed");
+  // An explicit change back to pending reopens it, whatever an earlier pass landed.
+  await mirrored(core, ctx, { [a]: "pending", [b]: "pending" });
+  expect((await issueOf(a)).status).toBe("open");
+});
+
+test("a replay still running when its wait ends says nothing of the steps it is making", async () => {
+  const slow = (real: Exec): Exec => async (file, args, opts) => { if (args[0] === "create") await Bun.sleep(300); return real(file, args, opts); };
+  const { core, ctx } = session(slow);
+  const names = [title("One"), title("Two"), title("Three")];
+  core.todo.recovery.begin(list(Object.fromEntries(names.map(name => [name, "pending" as const]))));
+  const early = await core.todo.recovery.recover(ctx, 50);
+  expect(early.line).toBeUndefined();
+  early.mark();
+  expect(core.todo.recovery.saved()!.told).toBeUndefined();
+});
+
+test("a completed step that will never be made is not named as missing", async () => {
+  const [a, b] = [title("Parse"), title("Docs")];
+  const { core, ctx } = session(real => async (file, args, opts) => args[0] === "create" ? internalFailure("boom") : real(file, args, opts));
+  core.todo.recovery.begin([{ name: "Tasks", tasks: [{ content: a, status: "completed" }, { content: b, status: "pending" }] }]);
+  const gap = await core.todo.recovery.recover(ctx, 5000);
+  expect(gap.line).toContain(`"${b}"`);
+  expect(gap.line).not.toContain(a);
+});
+
+test("the order of a list is recorded while Kata is out of reach", async () => {
+  const [a, b] = [title("Parse"), title("Docs")];
+  const { core, ctx } = session(() => async () => daemonUnavailable());
+  await core.todo.mirror(ctx, list({ [a]: "pending", [b]: "pending" }));
+  await core.todo.mirror(ctx, list({ [b]: "pending", [a]: "pending" }));
+  expect((await core.todo.listed(ctx))?.list[0]?.tasks.map(t => t.content)).toEqual([b, a]);
+});
+
+test("a record survives a move of the plan parent inside the interrupted window: its landed steps still stop a step from being made again", async () => {
+  const id = `mirrec-${unique()}`, entries: any[] = [];
+  const exec: Exec = async (_file, args, opts) => { return run(args, opts.cwd, opts.timeout, undefined, opts.input); };
+  const open = (from: any[]) => { const core = ompCore({ entries: from, executable: binary, exec }); return { core, ctx: { cwd, sessionManager: { getSessionId: () => id, getBranch: () => from } } }; };
+  const [a, other] = [title("Parse"), title("Docs")];
+  const first = open(entries);
+  await mirrored(first.core, first.ctx, { [a]: "pending", [other]: "pending" });
+  const record = first.core.todo.recovery.saved()!;
+  expect(record.landed[a]).toBe("pending");
+  // The deadline put the entries back: the parent is still bound, the mirror's memory of the pass is gone.
+  const rolledBack = entries.filter(entry => !String(entry.customType).endsWith("state"));
+  const parent = record.parent!, target = `moved${unique()}`;
+  await kata(["projects", "create", target, "--json"]);
+  await kata(["move", parent, target, "--json"]);
+  // `kata move` makes the step's issue anew in the target project; that one is closed while the record is waiting.
+  const copy = (await kata(["list", "--all", "--status", "open", "--json"])).issues.find((issue: any) => issue.title === a && String(issue.qualified_id ?? "").startsWith(`${target}#`));
+  await text(["claim", `${target}#${copy.short_id}`]);
+  await text(["close", `${target}#${copy.short_id}`, "--done", "--message", "Closed by the test while the interrupted update's record waits.", "--test", "true"]);
+  const second = open(rolledBack);
+  second.core.todo.recovery.load(record);
+  // The session reads its plan again before the list arrives, which follows the parent to its new project.
+  await second.core.todo.apply(second.ctx, "view", {});
+  await mirrored(second.core, second.ctx, { [a]: "pending", [other]: "pending" });
+  // Neither made again nor reopened.
+  const made = (await kata(["list", "--all", "--status", "all", "--json"])).issues.filter((issue: any) => issue.title === a);
+  expect(made.map((issue: any) => issue.status)).toEqual(["closed"]);
+  // A session that binds after the move has the moved parent saved and no alias for the old ref: the record's uid still names the plan.
+  const third = open(rolledBack.filter(entry => !String(entry.customType).endsWith("state")));
+  third.core.todo.recovery.load(record);
+  await mirrored(third.core, third.ctx, { [a]: "pending", [other]: "pending" });
+  expect((await kata(["list", "--all", "--status", "all", "--json"])).issues.filter((issue: any) => issue.title === a).map((issue: any) => issue.status)).toEqual(["closed"]);
+});
+
+test("a record for another project's parent with the same short id is not the plan's: its landed steps do not stop this plan from making them", async () => {
+  const { core, ctx } = session();
+  const [y, x] = [title("Parse"), title("Docs")];
+  await mirrored(core, ctx, { [y]: "pending" });
+  const own = core.todo.recovery.saved()!;
+  const short = own.parent!.split("#")[1];
+  core.todo.recovery.load({ parent: `elsewhere#${short}`, parentUid: "01ELSEWHEREELSEWHEREELSE", list: list({ [x]: "pending" }), landed: { [x]: "pending" }, tried: { [x]: "pending" } });
+  await mirrored(core, ctx, { [y]: "pending", [x]: "pending" });
+  expect(await issueOf(x)).toBeDefined();
+  expect(core.todo.recovery.saved()!.parent).toBe(own.parent);
+});
+
+// A fresh process whose plan was read without the parent's uid (the first read of it leaves the uid out), so the record's comparison must read the plan again: `slow` delays every read and create after the bind.
+async function unreadPlan() {
+  const id = `mirrec-${unique()}`, entries: any[] = [];
+  const exec: Exec = async (_file, args, opts) => run(args, opts.cwd, opts.timeout, undefined, opts.input);
+  const first = ompCore({ entries, executable: binary, exec });
+  const firstCtx = { cwd, sessionManager: { getSessionId: () => id, getBranch: () => entries } };
+  await mirrored(first, firstCtx, { [title("Parse")]: "pending" });
+  const own = first.todo.recovery.saved()!;
+  const uid = (await kata(["show", own.parent!, "--json"])).issue.uid as string;
+  let slowMs = 0, stripped = false;
+  const wrapped: Exec = async (file, args, opts) => {
+    if (slowMs && (args[0] === "show" || args[0] === "create")) await Bun.sleep(slowMs);
+    const result = await exec(file, args, opts);
+    if (!stripped && args[0] === "show" && args[1] === own.parent) { stripped = true; return { ...result, stdout: result.stdout.replace(/"uid":"[^"]*"/, '"uid":""') }; }
+    return result;
+  };
+  const rest = entries.filter(entry => !String(entry.customType).endsWith("state"));
+  const core = ompCore({ entries: rest, executable: binary, exec: wrapped });
+  const ctx = { cwd, sessionManager: { getSessionId: () => id, getBranch: () => rest } };
+  await core.session.start(ctx, { wait: 5000 });
+  expect(core.todo.reminder(ctx)?.parent).toBe(own.parent);
+  return { core, ctx, own, uid, slow: (ms: number) => { slowMs = ms; } };
+}
+
+test("a recovery's plan read and replay share the one wait it was given", async () => {
+  const { core, ctx, uid, slow } = await unreadPlan();
+  // The record names this plan by uid under a ref the plan does not have: reading the plan settles that, and the replay follows.
+  core.todo.recovery.load({ parent: "elsewhere#zzzz", parentUid: uid, list: list({ [title("Docs")]: "pending" }), landed: {}, tried: {} });
+  slow(400);
+  const started = Date.now();
+  await core.todo.recovery.recover(ctx, 600);
+  expect(Date.now() - started).toBeLessThan(900);
+});
+
+test("a fresh process that reads the plan and finds another parent than the record's drops the record", async () => {
+  const { core, ctx, own } = await unreadPlan();
+  core.todo.recovery.load({ parent: `elsewhere#${own.parent!.split("#")[1]}`, parentUid: "01ELSEWHEREELSEWHEREELSE", list: list({ [title("Docs")]: "pending" }), landed: {}, tried: {} });
+  expect((await core.todo.recovery.recover(ctx, 5000)).line).toBeUndefined();
+  expect(core.todo.recovery.saved()).toBeUndefined();
+});

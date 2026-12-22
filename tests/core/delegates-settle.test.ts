@@ -1,0 +1,339 @@
+import { expect, test } from "bun:test";
+import { EVIDENCE, expectRejection, finishes, holdKata, MESSAGE } from "../support/kata-fixture";
+import { delegatesFixture } from "./delegates-fixture";
+import { delegateKeys, sessionParentKeys } from "../../core/model";
+import { settled } from "./delegates-findings-helpers";
+
+// Delegate settle: handing back, rolling back, failed assignments, closed issues, and forks that share a delegate name.
+const DELEGATE = delegateKeys("omp"), SESSION = sessionParentKeys("omp");
+const { kata, show, deleteIssue, labels, fault, lead, LEAD, taskOf, childRef, closeByDelegate, expectRolledBack } = delegatesFixture();
+
+for (const outcome of ["completed", "aborted"] as const) test(`a delegate that ran a tool and exits ${outcome} with its issue open hands it back: comment, needs-human, needs-review, task back to the lead`, async () => {
+  const a = lead(); const parent = await a.plan(["Build the gamma widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the gamma widget");
+  await a.delegates.apply(a.started("gamma", "Build the gamma widget"));
+  await a.delegates.apply({ type: "ranTool", id: "gamma" });
+  await a.delegates.apply({ type: "exited", id: "gamma", outcome });
+  const view = await show(ref);
+  expect(labels(view)).toContain("needs-review");
+  expect(view.issue.status).toBe("open");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.status": "pending", "work.attention": "needs-human", [DELEGATE.status]: outcome });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+  expect(JSON.stringify(view)).toContain(`${outcome} without closing its Kata issue`);
+  expect(await a.delegated("Build the gamma widget")).toBe(false);
+});
+
+test("a failed write while tidying an older version's block leaves the status for a retry, with the flag and message already cleared", async () => {
+  const a = lead(); const parent = await a.plan(["Build the sigma widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the sigma widget");
+  for (const [key, value] of [["todo.status", "blocked"], ["work.attention", "stuck"], ["work.attention_msg", "Waiting on review"]]) await kata(["meta", "set", ref, key, value, "--json"]);
+  await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--json"]);
+  fault.failing = args => args[0] === "meta" && args[3] === "todo.status";
+  await a.view();
+  fault.failing = undefined;
+  const partial = (await show(ref)).issue.metadata;
+  expect(partial).toMatchObject({ "todo.status": "blocked", "work.attention": "ok" });
+  expect(partial["work.attention_msg"]).toBeUndefined();
+  await a.view();
+  expect((await show(ref)).issue.metadata["todo.status"]).toBe("completed");
+});
+
+test("a closed issue a dead delegate still marks is returned to the lead by the next plan read", async () => {
+  const a = lead(); const parent = await a.plan(["Build the omega widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the omega widget");
+  for (const [key, value] of [["teammate", "mate-omega"], [DELEGATE.subagent, "omega"], [SESSION.session, a.id], [DELEGATE.status, "running"]]) await kata(["meta", "set", ref, key, value, "--json"]);
+  await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--teammate", "mate-omega", "--json"]);
+  await a.view();
+  const metadata = (await show(ref)).issue.metadata;
+  expect(metadata[DELEGATE.subagent]).toBeUndefined();
+  expect(metadata).toMatchObject({ teammate: LEAD, [DELEGATE.status]: "ended", "todo.status": "completed" });
+});
+
+test("a delegate told to leave its issue open whose issue the lead closed before the settle read it leaves no delegate keys on the closed issue", async () => {
+  const a = lead(); const parent = await a.plan(["Build the psi2 widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the psi2 widget");
+  await a.delegates.apply(a.started("psi2", "Build the psi2 widget. Leave the Kata issue open."));
+  await a.delegates.apply({ type: "ranTool", id: "psi2" });
+  let armed = false;
+  fault.holding = async args => {
+    if (args[0] === "meta" && args[3] === DELEGATE.status) armed = true;
+    else if (armed && args[0] === "show") { armed = false; await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--json"]); }
+  };
+  await a.delegates.apply({ type: "exited", id: "psi2", outcome: "completed" });
+  fault.holding = undefined;
+  const view = await show(ref);
+  expect(view.issue.status).toBe("closed");
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+  expect(view.issue.metadata.teammate).toBe(LEAD);
+});
+
+test("a hand-back flag a person set on an issue the lead closes stays", async () => {
+  const a = lead(); const parent = await a.plan(["Build the gamma3 widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the gamma3 widget");
+  await kata(["meta", "set", ref, "work.attention", "needs-human", "--json"]);
+  await kata(["meta", "set", ref, "work.attention_msg", "Ask the user which API to keep.", "--json"]);
+  await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--json"]);
+  await a.view();
+  expect((await show(ref)).issue.metadata).toMatchObject({ "todo.status": "completed", "work.attention": "needs-human", "work.attention_msg": "Ask the user which API to keep." });
+});
+
+test("a delegate that exits having run no tool has its assignment rolled back, with no needs-review", async () => {
+  const a = lead(); const parent = await a.plan(["Build the delta widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the delta widget");
+  const before = await show(ref);
+  await a.delegates.apply(a.started("delta", "Build the delta widget"));
+  expect((await show(ref)).issue.metadata[DELEGATE.subagent]).toBe("delta");
+  await a.delegates.apply({ type: "exited", id: "delta", outcome: "ended" });
+  expectRolledBack(await show(ref), before);
+  expect(await a.delegated("Build the delta widget")).toBe(false);
+});
+
+test("a failed assignment is a named state; the delegate's next use retries it", async () => {
+  const a = lead(); const parent = await a.plan(["Build the zeta widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the zeta widget");
+  const delegate = a.delegate("zeta");
+  fault.failing = args => args[0] === "meta" && args[3] === DELEGATE.subagent;
+  await a.delegates.apply(a.started("zeta", "Build the zeta widget"));
+  expect(await delegate.assignment()).toBeUndefined();
+  expect(await delegate.unassigned()).toContain("delegation service permission denied");
+  expect(await a.delegated("Build the zeta widget")).toBe(true);
+  fault.failing = undefined;
+  await a.delegates.retryAssignment("zeta", { wake: false });
+  expect(await delegate.assignment()).toContain(ref);
+  expect((await show(ref)).issue.metadata[DELEGATE.subagent]).toBe("zeta");
+});
+
+test("a delegate's next use waits for its own assignment, not for the ones queued behind it", async () => {
+  const a = lead(); const parent = await a.plan(["Build the iota widget", "Build the kappa gadget"]);
+  const later = await taskOf(parent, "Build the kappa gadget");
+  const held = holdKata(args => args.some(arg => arg.includes(later.short_id)));
+  fault.holding = held.before;
+  const first = a.delegates.apply(a.started("iota", "Build the iota widget"));
+  const second = a.delegates.apply(a.started("kappa-gadget", "Build the kappa gadget"));
+  // Queued behind the held assignment, this call would never return.
+  const returned = await finishes(a.delegates.retryAssignment("iota", { wake: false }));
+  held.release();
+  await Promise.all([first, second]);
+  expect(returned).toBe(true);
+  expect(await a.delegate("iota").assignment()).toContain((await taskOf(parent, "Build the iota widget")).short_id);
+});
+
+test("a next use that joins a still-queued assignment retries it once if that attempt fails", async () => {
+  const a = lead(); const parent = await a.plan(["Build the lambda widget", "Lead step"]);
+  const task = await taskOf(parent, "Build the lambda widget");
+  let failures = 1;
+  fault.failing = args => args[0] === "meta" && args[3] === DELEGATE.subagent && failures-- > 0;
+  const start = a.delegates.apply(a.started("lambda", "Build the lambda widget"));
+  await a.delegates.retryAssignment("lambda", { wake: false });
+  await start;
+  expect(await a.delegate("lambda").assignment()).toContain(task.short_id);
+});
+
+test("a delegate whose assignment failed is handed back when it exits, even with no tool run", async () => {
+  const a = lead(); const parent = await a.plan(["Build the eta widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the eta widget");
+  fault.failing = args => args[0] === "meta" && args[3] === DELEGATE.subagent;
+  await a.delegates.apply(a.started("eta", "Build the eta widget"));
+  fault.failing = args => args[0] === "label";
+  await a.delegates.apply({ type: "exited", id: "eta", outcome: "completed" });
+  fault.failing = undefined;
+  await a.view();
+  const view = await show(ref);
+  expect(labels(view)).toContain("needs-review");
+  expect(view.issue.metadata.teammate).toBe(LEAD);
+  expect(await a.delegated("Build the eta widget")).toBe(false);
+  expect(a.core.session.owes()).toBe(false);
+});
+
+test("a rollback that failed partway finishes on the next settle instead of refusing the lead", async () => {
+  const a = lead(); const parent = await a.plan(["Build the iota widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the iota widget");
+  await a.delegates.apply(a.started("iota", "Build the iota widget"));
+  let refused = 0;
+  fault.failing = args => { const hit = args[0] === "meta" && args[1] === "unset" && args[3] === DELEGATE.status; if (hit) refused++; return hit; };
+  await a.delegates.apply({ type: "exited", id: "iota", outcome: "ended" });
+  expect(refused).toBeGreaterThan(0);
+  expect(await a.delegated("Build the iota widget")).toBe(true);
+  fault.failing = undefined;
+  await a.view();
+  const view = await show(ref);
+  expect(await a.delegated("Build the iota widget")).toBe(false);
+  for (const key of [DELEGATE.subagent, SESSION.session, DELEGATE.status, DELEGATE.parentAgent]) expect(view.issue.metadata[key]).toBeUndefined();
+  expect(view.issue.metadata.teammate).toBe(LEAD);
+});
+
+test("a write between the hand back's read and its status write is refused, and the next settle finishes the hand back", async () => {
+  const a = lead(); const parent = await a.plan(["Build the tau widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the tau widget");
+  await a.delegates.apply(a.started("tau", "Build the tau widget"));
+  await a.delegates.apply({ type: "ranTool", id: "tau" });
+  let written = false;
+  fault.holding = async args => { if (args[0] === "meta" && args[3] === "todo.status" && !written) { written = true; await kata(["meta", "set", ref, "note", "a person's write", "--json"]); } };
+  await a.delegates.apply({ type: "exited", id: "tau", outcome: "completed" });
+  fault.holding = undefined;
+  expect(written).toBe(true);
+  const refused = (await show(ref)).issue;
+  expect(refused.metadata).toMatchObject({ teammate: "mate-tau", [DELEGATE.subagent]: "tau" });
+  expect(refused.metadata["todo.status"]).not.toBe("pending");
+  expect(a.core.session.owes()).toBe(true);
+  await a.view();
+  const view = await show(ref);
+  expect(labels(view)).toContain("needs-review");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.status": "pending", note: "a person's write" });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+  expect(a.core.session.owes()).toBe(false);
+});
+
+test("a resumed delegate whose settle never finished keeps its issue instead of handing it back mid-work", async () => {
+  const a = lead(); const parent = await a.plan(["Build the kappa widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the kappa widget");
+  await a.delegates.apply(a.started("kappa", "Build the kappa widget"));
+  fault.failing = args => args[0] === "meta" && args[3] === "todo.status";
+  await a.delegates.apply({ type: "exited", id: "kappa", outcome: "ended" });
+  fault.failing = undefined;
+  await a.delegates.retryAssignment("kappa", { wake: false });
+  await a.view();
+  const view = await show(ref);
+  expect(view.issue.metadata[DELEGATE.subagent]).toBe("kappa");
+  expect(view.issue.metadata.teammate).toBe("mate-kappa");
+  expect(await a.delegated("Build the kappa widget")).toBe(true);
+});
+test("a delegate whose issue was deleted settles instead of waiting forever", async () => {
+  const a = lead(); const parent = await a.plan(["Build the chi widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the chi widget");
+  await a.delegates.apply(a.started("chi", "Build the chi widget"));
+  await a.delegates.apply({ type: "ranTool", id: "chi" });
+  await deleteIssue(ref);
+  await a.delegates.apply({ type: "exited", id: "chi", outcome: "completed" });
+  expect(settled(a, "chi")).toBe(true);
+});
+
+test("a delegate that exits with its issue closed leaves it closed and returns it to the lead, so a new plan can retire it", async () => {
+  const a = lead(); const parent = await a.plan(["Build the theta widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the theta widget");
+  await a.delegates.apply(a.started("theta", "Build the theta widget"));
+  await closeByDelegate(ref, "mate-theta");
+  await a.delegates.apply({ type: "exited", id: "theta", outcome: "completed" });
+  const view = await show(ref);
+  expect(view.issue.status).toBe("closed");
+  expect(labels(view)).not.toContain("needs-review");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.status": "completed", [DELEGATE.status]: "completed" });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+  await a.plan(["Lead step", "Build the eta widget"]);
+  const retired = await show(ref);
+  expect(retired.issue.status).toBe("closed");
+  expect(retired.issue.metadata["todo.removed"]).toBe(true);
+});
+
+// A fork that reserved the source's task while it was free, before the source's own delegate of that name took it.
+async function forkReserving(a: ReturnType<typeof lead>, text: string) {
+  const f = lead({ entries: a.entries, id: a.id, fork: true });
+  await f.view();
+  await f.delegates.check([text], "fork-call", undefined);
+  return f;
+}
+
+for (const closed of [true, false]) test(`a forked session's refused delegate with the same name leaves the source delegate's ${closed ? "closed" : "open"} issue alone`, async () => {
+  const name = closed ? "omicron2" : "omicron3", title = `Build the ${name} widget`;
+  const a = lead(); const parent = await a.plan([title, "Lead step"]);
+  const ref = await childRef(parent, title);
+  const f = await forkReserving(a, title);
+  await a.delegates.apply(a.started(name, title));
+  await f.delegates.apply(f.started(name, title, { teammate: `mate-${name}-fork`, call: "fork-call" }));
+  expect(await f.delegate(name).assignment()).toBeUndefined();
+  if (closed) await closeByDelegate(ref, `mate-${name}`);
+  else await f.delegates.apply({ type: "ranTool", id: name });
+  await f.delegates.apply({ type: "exited", id: name, outcome: "failed" });
+  const view = await show(ref);
+  expect(view.issue.status).toBe(closed ? "closed" : "open");
+  expect(labels(view)).not.toContain("needs-review");
+  expect(view.issue.metadata).toMatchObject({ teammate: `mate-${name}`, [DELEGATE.subagent]: name, [SESSION.session]: a.id, [DELEGATE.status]: "running", ...(closed ? {} : { "todo.status": "in_progress" }) });
+  expect(Object.keys(view.issue.metadata).filter(k => k.startsWith("notify."))).toEqual([]);
+  expect(JSON.stringify(view.comments ?? [])).not.toContain("without closing its Kata issue");
+});
+
+test("a delegate that closes its issue as wontfix and exits leaves it abandoned and returned to the lead", async () => {
+  const a = lead(); const parent = await a.plan(["Build the sigma widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the sigma widget");
+  await a.delegates.apply(a.started("sigma", "Build the sigma widget"));
+  await kata(["close", ref, "--wontfix", "--message", "Not needed: the sigma widget is covered by the existing module already.", "--teammate", "mate-sigma", "--json"]);
+  await a.delegates.apply({ type: "exited", id: "sigma", outcome: "completed" });
+  const view = await show(ref);
+  expect(view.issue.status).toBe("closed");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.status": "abandoned" });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+});
+
+test("a lead with no record of the delegate returns its closed plan item when a new plan replaces the list", async () => {
+  const a = lead(); const parent = await a.plan(["Build the tau widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the tau widget");
+  await a.delegates.apply(a.started("tau", "Build the tau widget"));
+  await closeByDelegate(ref, "mate-tau");
+  // The same session resumed: its plan is adopted again, but no record in memory holds the item.
+  const b = lead({ entries: a.entries, id: a.id });
+  await b.plan(["Lead step", "Build the upsilon widget"]);
+  const view = await show(ref);
+  expect(view.issue.status).toBe("closed");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.removed": true, [DELEGATE.status]: "ended", "todo.status": "completed" });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+});
+
+test("a closed plan item whose delegate has not exited still refuses a new plan", async () => {
+  const a = lead(); const parent = await a.plan(["Build the phi widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the phi widget");
+  await a.delegates.apply(a.started("phi", "Build the phi widget"));
+  await closeByDelegate(ref, "mate-phi");
+  await expectRejection(a.plan(["Lead step", "Build the psi widget"]), /belongs to a delegate/);
+  expect((await show(ref)).issue.metadata).toMatchObject({ teammate: "mate-phi", [DELEGATE.subagent]: "phi" });
+});
+
+test("starting a closed item a past delegate still marks reopens it on the first call", async () => {
+  const a = lead(); const parent = await a.plan(["Build the chi2 widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the chi2 widget");
+  await a.delegates.apply(a.started("chi2", "Build the chi2 widget"));
+  await closeByDelegate(ref, "mate-chi2");
+  const b = lead({ entries: a.entries, id: a.id });
+  const result = await b.core.todo.apply(b.ctx, "start", { task: "Build the chi2 widget" });
+  expect(result.failed, result.text).toBeFalsy();
+  const view = await show(ref);
+  expect(view.issue.status).toBe("open");
+  expect(view.issue.metadata).toMatchObject({ teammate: LEAD, "todo.status": "in_progress" });
+  expect(view.issue.metadata[DELEGATE.subagent]).toBeUndefined();
+});
+
+test("the turn-end reminder lists a task whose delegate handed it back while the turn end waited", async () => {
+  const a = lead(); await a.plan(["Build the zeta widget"]);
+  await a.delegates.apply(a.started("zeta", "Build the zeta widget"));
+  await a.delegates.apply({ type: "ranTool", id: "zeta" });
+  // The hand back's writes fail, so it is still queued when the turn ends; the plan the turn end reads still shows the task delegated.
+  fault.failing = args => ["label", "comment", "meta", "notify"].includes(args[0]);
+  await a.delegates.apply({ type: "exited", id: "zeta", outcome: "aborted" });
+  fault.failing = undefined;
+  expect(await a.core.session.stop(a.ctx, [])).toContain("Build the zeta widget");
+});
+
+test("returning a closed issue unsets this host's delegate key and leaves the key of another host's running delegate", async () => {
+  const a = lead(); const parent = await a.plan(["Build the omega2 widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the omega2 widget");
+  for (const [key, value] of [["teammate", "mate-omega2"], [DELEGATE.subagent, "omega2"], [SESSION.session, a.id], [DELEGATE.status, "running"], ["claude-code.subagent_id", "other-host-agent"]]) await kata(["meta", "set", ref, key, value, "--json"]);
+  await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--teammate", "mate-omega2", "--json"]);
+  await a.view();
+  const metadata = (await show(ref)).issue.metadata;
+  expect(metadata[DELEGATE.subagent]).toBeUndefined();
+  expect(metadata["claude-code.subagent_id"]).toBe("other-host-agent");
+});
+
+test("a delegate with a very long name that exits without closing is handed back with a message a later close recognises and clears", async () => {
+  const name = `fz3-${"n".repeat(500)}`;
+  const a = lead(); const parent = await a.plan(["Build the fz3 widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the fz3 widget");
+  await a.delegates.apply(a.started(name, "Build the fz3 widget"));
+  await a.delegates.apply({ type: "ranTool", id: name });
+  await a.delegates.apply({ type: "exited", id: name, outcome: "completed" });
+  expect((await show(ref)).issue.metadata["work.attention"]).toBe("needs-human");
+  await kata(["close", ref, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--json"]);
+  await a.view();
+  const metadata = (await show(ref)).issue.metadata;
+  expect(metadata["work.attention"]).toBe("ok");
+  expect(metadata["work.attention_msg"]).toBeUndefined();
+});
